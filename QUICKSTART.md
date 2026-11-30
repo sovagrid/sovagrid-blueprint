@@ -26,11 +26,19 @@ bash -o pipefail -c 'curl -fsSL https://github.com/sovagrid/sovagrid-blueprint/r
 
 ## Настроить публичный адрес после установки
 
-Для установленного `server-v1.0.0` переустановка не требуется. На сервере выполните команду, заменив `SERVER_ADDRESS` его публичным IPv4 или доменом:
+Переустановка не требуется. Для `server-v1.1.0` и новее возьмите `run.sh` из файлов того [серверного выпуска](https://github.com/sovagrid/sovagrid-blueprint/releases), который сейчас установлен на Hub. Замените `server-vX.Y.Z` его точным тегом, а `SERVER_ADDRESS` — публичным IPv4 или доменом сервера без `https://`, порта и пути. Выполните команду на сервере с Hub.
 
 ```sh
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/sovagrid/sovagrid-blueprint/main/bootstrap/run.sh | sudo bash -s -- --configure-web --public-address SERVER_ADDRESS'
+bash -o pipefail -c 'curl -fsSL "https://github.com/sovagrid/sovagrid-blueprint/releases/download/$1/run.sh" | sudo bash -s -- --configure-web --public-address "$2"' _ server-vX.Y.Z SERVER_ADDRESS
 ```
+
+Для `server-v1.0.0` скачайте `run.sh` из коммита с хешем манифеста этого выпуска. Вместо `SERVER_ADDRESS` укажите публичный IPv4 или домен в том же формате.
+
+```sh
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/sovagrid/sovagrid-blueprint/fabc6df188167b4c07e39e74f0af87e05f4ad04c/bootstrap/run.sh | sudo bash -s -- --configure-web --public-address "$1"' _ SERVER_ADDRESS
+```
+
+Если тег неизвестен, сравните SHA-256 установленного файла (`sudo sha256sum /opt/sovagrid-src/sovagrid-bundle.json`) с SHA-256 файла `sovagrid-bundle.json` из предполагаемого выпуска. На совместимой управляемой установке публичный адрес также можно настроить через Connect или настройки Web. [Варианты настройки HTTPS](PUBLIC_WEB.md)
 
 Скрипт проверит установленные исходники, сохранит путь панели и поведение корня, переключит локальную конфигурацию на публичный HTTPS и проверит сертификат. При ошибке он попытается вернуть прежнюю локальную конфигурацию. Данные и пароль Hub сохраняются. После успеха откройте напечатанный HTTPS-адрес на телефоне или компьютере. Текущая проверка требует, чтобы публичный IPv4 был назначен интерфейсу Ubuntu; адрес провайдера через NAT пока не поддерживается.
 
