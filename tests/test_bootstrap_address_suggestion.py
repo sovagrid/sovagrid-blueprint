@@ -72,7 +72,7 @@ class InteractiveAddressChoiceTests(unittest.TestCase):
                       f"suggest_address_if_interactive {int(interactive)}\n")
             if answer is not None:
                 script += f"apply_public_address_answer {shlex.quote(answer)}\n"
-            script += "printf '%s\\n' \"$public_address\"\n"
+            script += "check_public_address_syntax\nprintf '%s\\n' \"$public_address\"\n"
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith("SOVAGRID_")}
             env.update(environment or {})
@@ -94,6 +94,15 @@ class InteractiveAddressChoiceTests(unittest.TestCase):
             with self.subTest(address=address, source="argument"):
                 self.assertEqual(self.choice(arguments=("--public-address", address)),
                                  (address, False))
+
+    def test_explicit_dash_selects_ssh_without_address_discovery(self):
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive, source="environment"):
+                self.assertEqual(self.choice(environment={"SOVAGRID_PUBLIC_ADDRESS": "-"},
+                                             interactive=interactive), ("", False))
+            with self.subTest(interactive=interactive, source="argument"):
+                self.assertEqual(self.choice(arguments=("--public-address", "-"),
+                                             interactive=interactive), ("", False))
 
     def test_noninteractive_and_configure_modes_never_autodetect(self):
         self.assertEqual(self.choice(interactive=False), ("", False))

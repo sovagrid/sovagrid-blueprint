@@ -39,6 +39,11 @@ while (( $# )); do
   esac
 done
 
+# An explicit SSH-only choice must keep address discovery disabled.
+if [[ $setup_mode == install && $public_address == '-' ]]; then
+  public_address=''
+fi
+
 suggest_public_ipv4() {
   command -v python3 >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 || return 0
   python3 -B -I - <<'PY'
