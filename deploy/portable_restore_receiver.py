@@ -10,19 +10,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 from datetime import datetime
-from datetime import datetime
 import ctypes
 import errno
 import fcntl
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import re
-import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -50,7 +46,7 @@ class Refused(RuntimeError):
     pass
 
 
-def need(value, code):
+def need(value: object, code: str) -> None:
     if not value:
         raise Refused(code)
 

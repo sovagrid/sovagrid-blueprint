@@ -45,7 +45,7 @@ def _regular_file(root: Path, relative: str) -> Path:
     return path
 
 
-def _entrypoints(root: Path) -> dict:
+def _entrypoints(root: Path) -> dict[str, object]:
     path = _regular_file(root, ENTRYPOINTS)
     try:
         with path.open("rb") as stream:
@@ -71,8 +71,11 @@ def asset_files(root: Path, names: tuple[str, ...] = RESTORE_ASSETS) -> dict[str
     for name in names:
         relative = name
         if entrypoints is not None:
-            relative = entrypoints.get(name)
-            match = _ASSET_PATH.fullmatch(relative) if isinstance(relative, str) else None
+            entrypoint = entrypoints.get(name)
+            if not isinstance(entrypoint, str):
+                raise WebAssetsError(f"invalid Web entrypoint: {name}")
+            relative = entrypoint
+            match = _ASSET_PATH.fullmatch(relative)
             if not match or match[1] != name.rsplit(".", 1)[1] or relative.split("/")[-1] != name:
                 raise WebAssetsError(f"invalid Web entrypoint: {name}")
         files[name] = _regular_file(root, relative)

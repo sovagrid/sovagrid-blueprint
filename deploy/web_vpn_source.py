@@ -11,6 +11,8 @@ record lets the next request clean an orphan after process interruption.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import json
 import os
 from pathlib import Path
@@ -20,7 +22,10 @@ import uuid
 
 from sovagrid_connect.agent_rpc import RPCError, Stage
 from sovagrid_connect.core import ConnectionOptions
-from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+if TYPE_CHECKING:
+    from deploy.web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+else:
+    from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
 
 
 SHA = re.compile(r"[0-9a-f]{64}\Z")

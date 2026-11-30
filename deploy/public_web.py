@@ -25,6 +25,40 @@ import subprocess
 import sys
 import threading
 import uuid
+from collections.abc import Iterator, Sequence
+from types import FrameType
+from typing import IO, Any, Literal, NoReturn, Protocol, TypedDict, cast, overload
+
+
+class PublicConfig(TypedDict):
+    mode: str
+    address: str
+    acme_environment: str
+    panel_path: str
+    root_behavior: str
+
+
+class PublicState(TypedDict):
+    protocol: int
+    generation: str
+    config: PublicConfig
+    sha256: dict[str, str]
+
+
+class WebResponse(TypedDict, total=False):
+    protocol: int
+    ok: bool
+    config: PublicConfig | None
+    expected_state_sha256: str | None
+    source_manifest_sha256: str
+    changed: bool
+    url: str
+    certificate_verified: bool
+    enabled: bool
+
+
+class CommandRunner(Protocol):
+    def __call__(self, argv: Sequence[str], timeout: float = 45) -> bytes: ...
 
 
 PUBLIC = "/etc/sovagrid/public-web"
@@ -50,7 +84,7 @@ REQUIRED = {
 PIN = "caddy:2.11.7-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f"
 IMPORTS = ("import /etc/caddy/public/global/*.options", "import /etc/caddy/public/sites/*.caddy",
            "import /etc/caddy/public/local/*.caddy")
-ACTIVE_PROCESS = None
+ACTIVE_PROCESS: subprocess.Popen[bytes] | None = None
 ERRORS = {
     "INVALID_REQUEST": "Неверные настройки публичного адреса.",
     "UNMANAGED": "Нужна исправная установка SovaGrid под управлением установщика.",
@@ -209,25 +243,25 @@ sys.exit(1)
 
 
 class PublicWebError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(ERRORS[code])
 
 
-def require(value, code="STATE_UNTRUSTED"):
+def require(value: object, code: str = "STATE_UNTRUSTED") -> None:
     if not value:
         raise PublicWebError(code)
 
 
-def encode(value):
+def encode(value: object) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def digest(raw):
+def digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def unique(pairs):
+def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         require(key not in result, "INVALID_REQUEST")
@@ -235,11 +269,11 @@ def unique(pairs):
     return result
 
 
-def constant(_value):
+def constant(_value: str) -> NoReturn:
     raise PublicWebError("INVALID_REQUEST")
 
 
-def decode(raw, limit=4096):
+def decode(raw: bytes, limit: int = 4096) -> dict[str, Any]:
     require(isinstance(raw, bytes) and len(raw) <= limit, "INVALID_REQUEST")
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=constant)
@@ -252,12 +286,12 @@ def decode(raw, limit=4096):
                 pending.extend((child, depth + 1) for child in item.values())
             elif isinstance(item, list):
                 pending.extend((child, depth + 1) for child in item)
-        return value
+        return cast(dict[str, Any], value)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise PublicWebError("INVALID_REQUEST") from error
 
 
-def validate_config(value):
+def validate_config(value: Any) -> PublicConfig:
     required = {"mode", "address", "acme_environment"}
     allowed = required | {"panel_path", "root_behavior"}
     require(isinstance(value, dict) and required <= set(value) <= allowed, "INVALID_REQUEST")
@@ -284,15 +318,15 @@ def validate_config(value):
                 and re.fullmatch(r"[a-z][a-z0-9-]*", labels[-1])
                 and not address.endswith((".local", ".localhost", ".internal", ".test", ".invalid", ".example")),
                 "INVALID_REQUEST")
-    return {**value, "panel_path": panel_path, "root_behavior": root_behavior}
+    return cast(PublicConfig, {**value, "panel_path": panel_path, "root_behavior": root_behavior})
 
 
-def validate_expected(value):
+def validate_expected(value: object) -> str | None:
     require(value is None or isinstance(value, str) and HASH.fullmatch(value), "INVALID_REQUEST")
-    return value
+    return cast(str | None, value)
 
 
-def render(config, generation_dir, site_template, compose_template):
+def render(config: PublicConfig, generation_dir: str, site_template: str, compose_template: str) -> dict[str, bytes]:
     config = validate_config(config)
     address = config["address"]
     panel_path = config["panel_path"]
@@ -353,7 +387,7 @@ def render(config, generation_dir, site_template, compose_template):
 
 class Runner:
     """Fixed local tools, finite runtime/output, never return command output to UI."""
-    def __call__(self, argv, timeout=45):
+    def __call__(self, argv: Sequence[str], timeout: float = 45) -> bytes:
         global ACTIVE_PROCESS
         try:
             environment = dict(os.environ)
@@ -366,11 +400,12 @@ class Runner:
             raise PublicWebError("COMMAND_FAILED") from error
         data = bytearray()
         overflow = threading.Event()
+        output = cast(IO[bytes], process.stdout)
 
-        def read():
+        def read() -> None:
             while True:
                 try:
-                    block = process.stdout.read(65536)
+                    block = output.read(65536)
                 except (OSError, ValueError):
                     return
                 if not block:
@@ -398,13 +433,13 @@ class Runner:
             incomplete = reader.is_alive()
             # Raw FileIO has no BufferedReader lock: an escaped descendant may
             # retain the pipe, but close must never hold the operation lock.
-            process.stdout.close()
+            output.close()
             ACTIVE_PROCESS = None
         require(status == 0 and not overflow.is_set() and not incomplete, "COMMAND_FAILED")
         return bytes(data)
 
 
-def interrupted(_number, _frame):
+def interrupted(_number: int, _frame: FrameType | None) -> NoReturn:
     # SSH disconnect/GUI cancellation must not release the shared update lock
     # while an orphaned Compose client is still changing containers. A write
     # may already have committed; the GUI always reconciles status afterwards.
@@ -422,16 +457,22 @@ def interrupted(_number, _frame):
 
 
 class PublicWeb:
-    def __init__(self, root="/", *, uid=0, runner=None):
+    def __init__(self, root: str | os.PathLike[str] = "/", *, uid: int = 0, runner: CommandRunner | None = None) -> None:
         # A non-/ root and UID are dependency injection for disposable tests only.
         self.root, self.uid = Path(root), uid
         self.run = runner or Runner()
 
-    def path(self, absolute):
+    def path(self, absolute: str) -> Path:
         require(isinstance(absolute, str) and absolute.startswith("/") and ".." not in absolute.split("/"))
         return self.root / absolute.lstrip("/")
 
-    def check(self, absolute, *, directory=False, private=False, limit=1024 * 1024):
+    @overload
+    def check(self, absolute: str, *, directory: Literal[True], private: bool = False, limit: int = 1024 * 1024) -> None: ...
+
+    @overload
+    def check(self, absolute: str, *, directory: Literal[False] = False, private: bool = False, limit: int = 1024 * 1024) -> bytes: ...
+
+    def check(self, absolute: str, *, directory: bool = False, private: bool = False, limit: int = 1024 * 1024) -> bytes | None:
         path = self.path(absolute)
         relative = path.relative_to(self.root)
         for ancestor in [self.root / Path(*relative.parts[:i]) for i in range(1, len(relative.parts))]:
@@ -447,7 +488,7 @@ class PublicWeb:
             return path.read_bytes()
         return None
 
-    def source(self):
+    def source(self) -> str:
         try:
             require(self.check("/var/lib/sovagrid/.managed-by-run-sh", private=True) is not None, "UNMANAGED")
             root = self.path(SOURCE)
@@ -477,17 +518,17 @@ class PublicWeb:
         except (OSError, KeyError, TypeError, PublicWebError) as error:
             raise PublicWebError("SOURCE_UNTRUSTED") from error
 
-    def templates(self):
+    def templates(self) -> tuple[str, str]:
         return (self.check(SOURCE + "/sovagrid-blueprint/deploy/public-web.site.template").decode(),
                 self.check(SOURCE + "/sovagrid-blueprint/deploy/compose.public-web.template").decode())
 
-    def ssh_gateway_managed(self):
+    def ssh_gateway_managed(self) -> bool:
         if not os.path.lexists(self.path(SSH_GATEWAY_MARKER)):
             return False
         require(self.check(SSH_GATEWAY_MARKER, private=True) == b"SOVAGRID_SSH_GATEWAY_V1\n")
         return True
 
-    def local_web_inactive(self):
+    def local_web_inactive(self) -> None:
         # Separate local-only ownership must be released before this helper
         # installs a public overlay with its own loopback route. A broken or
         # foreign local directory must never be silently ignored.
@@ -500,7 +541,7 @@ class PublicWeb:
         except OSError as error:
             raise PublicWebError("STATE_UNTRUSTED") from error
 
-    def state(self):
+    def state(self) -> tuple[PublicState | None, str | None]:
         try:
             if not os.path.lexists(self.path(PUBLIC)):
                 return None, None
@@ -526,16 +567,16 @@ class PublicWeb:
             for name in value["sha256"]:
                 require(isinstance(value["sha256"][name], str) and HASH.fullmatch(value["sha256"][name])
                         and digest(self.check(generation + "/" + name)) == value["sha256"][name])
-            return value, digest(raw)
+            return cast(PublicState, value), digest(raw)
         except (OSError, KeyError, TypeError, UnicodeError, PublicWebError) as error:
             raise PublicWebError("STATE_UNTRUSTED") from error
 
-    def overlay(self, state=None):
+    def overlay(self, state: PublicState | None = None) -> str | None:
         if state is None:
             state, _ = self.state()
         return PUBLIC + "/generations/" + state["generation"] + "/compose.yaml" if state else None
 
-    def compose(self, state=None):
+    def compose(self, state: PublicState | None = None) -> list[str]:
         # Preserve Telegram's existing opt-in overlay too. Fixed paths, no shell.
         args = ["docker", "compose", "--env-file", str(self.path("/etc/sovagrid/deploy.env")),
                 "-f", str(self.path(SOURCE + "/sovagrid-blueprint/deploy/compose.yaml"))]
@@ -544,10 +585,10 @@ class PublicWeb:
             self.check("/etc/sovagrid-hub/bot.token", limit=4096)
             args += ["-f", str(self.path(SOURCE + "/sovagrid-blueprint/deploy/compose.telegram.yaml"))]
         if state:
-            args += ["-f", str(self.path(self.overlay(state)))]
+            args += ["-f", str(self.path(cast(str, self.overlay(state))))]
         return args
 
-    def local_health(self):
+    def local_health(self) -> None:
         # A Hub installed with --hub-only has a separate CA. The usual file
         # can still be the CA of the external Hub trusted by the original Agent.
         try:
@@ -566,7 +607,7 @@ class PublicWeb:
         except (OSError, ValueError) as error:
             raise PublicWebError("LOCAL_UNHEALTHY") from error
 
-    def address_check(self, config):
+    def address_check(self, config: PublicConfig) -> None:
         try:
             local = json.loads(self.run(["ip", "-j", "address", "show"], timeout=10))
             addresses = {ipaddress.ip_address(row["local"]).compressed for iface in local
@@ -588,7 +629,7 @@ class PublicWeb:
                 raise
             raise PublicWebError("ADDRESS_NOT_LOCAL") from error
 
-    def ports(self, current):
+    def ports(self, current: PublicState | None) -> None:
         ids = self.run(["docker", "ps", "--format", "{{.ID}}"], timeout=10).decode("ascii").splitlines()
         require(len(ids) <= 1024, "PORT_BUSY")
         owned = set()
@@ -625,7 +666,7 @@ class PublicWeb:
                         continue
                     raise PublicWebError("PORT_BUSY") from error
 
-    def preview(self, config):
+    def preview(self, config: Any) -> WebResponse:
         config = validate_config(config)
         require(not (config["mode"] == "ip" and ipaddress.ip_address(config["address"]).version == 6), "IPV6_UNAVAILABLE")
         self.local_web_inactive()
@@ -639,18 +680,18 @@ class PublicWeb:
                 "source_manifest_sha256": source_sha, "changed": current is None or current["config"] != config or template_changed,
                 "url": self.url(config), "certificate_verified": False}
 
-    def generation_matches_templates(self, state):
+    def generation_matches_templates(self, state: PublicState) -> bool:
         """Compare the approved generation with rendering at its own path."""
         generation = PUBLIC + "/generations/" + state["generation"]
         current = render(state["config"], generation, *self.templates())
         return {name: digest(raw) for name, raw in current.items()} == state["sha256"]
 
     @staticmethod
-    def url(config):
+    def url(config: PublicConfig) -> str:
         address = config["address"]
         return "https://" + (f"[{address}]" if ":" in address else address)
 
-    def mkdir(self, absolute, mode=0o700):
+    def mkdir(self, absolute: str, mode: int = 0o700) -> None:
         path = self.path(absolute)
         if os.path.lexists(path):
             self.check(absolute, directory=True)
@@ -662,14 +703,14 @@ class PublicWeb:
             self.sync_directory(path.parent)
 
     @staticmethod
-    def sync_directory(directory):
+    def sync_directory(directory: str | os.PathLike[str]) -> None:
         descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
 
-    def atomic(self, absolute, raw, mode=0o600):
+    def atomic(self, absolute: str, raw: bytes, mode: int = 0o600) -> None:
         parent = self.path(absolute).parent
         temporary = parent / (".write-" + uuid.uuid4().hex)
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
@@ -686,7 +727,7 @@ class PublicWeb:
                 temporary.unlink()
 
     @contextlib.contextmanager
-    def lock(self):
+    def lock(self) -> Iterator[None]:
         # /etc/sovagrid is already managed. Preview never creates this lock.
         self.check("/var/lib/sovagrid", directory=True)
         # Outside updater snapshots: restoring /etc/sovagrid must not replace
@@ -703,7 +744,7 @@ class PublicWeb:
         finally:
             os.close(descriptor)
 
-    def create_generation(self, config):
+    def create_generation(self, config: PublicConfig) -> PublicState:
         if not os.path.lexists(self.path(PUBLIC)):
             # Publish ownership atomically: interruption between mkdir and the
             # marker must not leave an unowned directory that GUI cannot retry.
@@ -725,7 +766,7 @@ class PublicWeb:
         return {"protocol": 1, "generation": generation, "config": config,
                 "sha256": {name: digest(raw) for name, raw in files.items()}}
 
-    def validate_compose(self, state):
+    def validate_compose(self, state: PublicState | None) -> None:
         args = self.compose(state)
         self.run(args + ["config", "--quiet"])
         image = self.run(["docker", "image", "inspect", "--format", "{{.Id}}", "sovagrid-web:local"]).decode("ascii").strip()
@@ -739,13 +780,13 @@ class PublicWeb:
                   "--tmpfs", "/data:rw,nosuid,nodev,noexec,size=16m,uid=10002,gid=10002,mode=0700",
                   "-e", "XDG_DATA_HOME=/data", "-e", "XDG_CONFIG_HOME=/tmp/config",
                   "--mount", "type=bind,src=" + str(self.path(SOURCE + "/sovagrid-web/deploy/Caddyfile.container")) + ",dst=/etc/caddy/Caddyfile,readonly",
-                  "--mount", "type=bind,src=" + str(self.path(self.overlay(state)).parent / "caddy") + ",dst=/etc/caddy/public,readonly",
+                  "--mount", "type=bind,src=" + str(self.path(cast(str, self.overlay(state))).parent / "caddy") + ",dst=/etc/caddy/public,readonly",
                   image, "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"])
 
-    def start(self, state):
+    def start(self, state: PublicState | None) -> None:
         self.run(self.compose(state) + ["up", "-d", "--no-deps", "web"], timeout=90)
 
-    def runtime_matches(self, state):
+    def runtime_matches(self, state: PublicState | None) -> bool:
         ids = self.run(["docker", "ps", "--filter", "label=com.docker.compose.project=sovagrid",
                         "--filter", "label=com.docker.compose.service=web", "--format", "{{.ID}}"], timeout=10).decode("ascii").splitlines()
         if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", ids[0]):
@@ -757,7 +798,7 @@ class PublicWeb:
         if state is None:
             mounted = not mounts
         else:
-            expected_source = str(self.path(self.overlay(state)).parent / "caddy")
+            expected_source = str(self.path(cast(str, self.overlay(state))).parent / "caddy")
             mounted = len(mounts) == 1 and mounts[0].get("Source") == expected_source and mounts[0].get("RW") is False
         bindings = record.get("NetworkSettings", {}).get("Ports", {}) or {}
         actual_ports = {(port, binding.get("HostIp"), binding.get("HostPort"))
@@ -769,7 +810,7 @@ class PublicWeb:
         private_ip = any(item.get("IPAddress") == "172.30.253.10" for item in network.values())
         return mounted and actual_ports == expected_ports and private_ip
 
-    def public_health(self, config):
+    def public_health(self, config: PublicConfig) -> None:
         # Staging is an explicit CA test, with no credentials transmitted. Never
         # call its certificate trusted. Production always uses system PKI.
         # A socket timeout does not bound libc/NSS DNS. The whole poll, including
@@ -779,7 +820,7 @@ class PublicWeb:
         except PublicWebError as error:
             raise PublicWebError("PUBLIC_UNHEALTHY") from error
 
-    def public_panel_health(self, config):
+    def public_panel_health(self, config: PublicConfig) -> None:
         try:
             self.run([sys.executable, "-I", "-c", PUBLIC_PANEL_HEALTH_SCRIPT,
                       self.url(config), config["acme_environment"], config["panel_path"],
@@ -787,7 +828,7 @@ class PublicWeb:
         except PublicWebError as error:
             raise PublicWebError("PUBLIC_UNHEALTHY") from error
 
-    def public_ssh_health(self, config):
+    def public_ssh_health(self, config: PublicConfig) -> None:
         # The apply and refresh paths have verified this helper in the installed manifest.
         probe = self.path(SOURCE + "/" + SSH_PROBE)
         try:
@@ -796,7 +837,7 @@ class PublicWeb:
         except PublicWebError as error:
             raise PublicWebError("PUBLIC_UNHEALTHY") from error
 
-    def restore(self, previous):
+    def restore(self, previous: PublicState | None) -> None:
         if previous is not None:
             self.atomic(PUBLIC + "/state.json", encode(previous))
         self.start(previous)
@@ -809,28 +850,29 @@ class PublicWeb:
             # be live. Commit removal only after closed bindings are verified.
             self.remove_state()
 
-    def remove_state(self):
+    def remove_state(self) -> None:
         with contextlib.suppress(FileNotFoundError):
             self.path(PUBLIC + "/state.json").unlink()
         if self.path(PUBLIC).is_dir():
             self.sync_directory(self.path(PUBLIC))
 
-    def apply(self, config, expected, expected_source):
+    def apply(self, config: Any, expected: object, expected_source: object) -> WebResponse:
         config, expected = validate_config(config), validate_expected(expected)
         require(isinstance(expected_source, str) and HASH.fullmatch(expected_source), "INVALID_REQUEST")
         with self.lock():
-            return self._apply_locked(config, expected, expected_source)
+            return self._apply_locked(config, expected, cast(str, expected_source))
 
-    def refresh(self, *, lock_held=False):
+    def refresh(self, *, lock_held: bool = False) -> WebResponse:
         """Re-render an already approved public address after a source update."""
         with contextlib.nullcontext() if lock_held else self.lock():
             source_sha = self.source()
             current, state_sha = self.state()
             require(current is not None, "STATE_CHANGED")
+            current = cast(PublicState, current)
             return self._apply_locked(current["config"], state_sha, source_sha,
                                       require_ssh_route=True)
 
-    def _apply_locked(self, config, expected, expected_source, *, require_ssh_route=False):
+    def _apply_locked(self, config: PublicConfig, expected: str | None, expected_source: str, *, require_ssh_route: bool = False) -> WebResponse:
         preview = self.preview(config)
         require(preview["source_manifest_sha256"] == expected_source, "STATE_CHANGED")
         previous, current_sha = self.state()
@@ -873,7 +915,7 @@ class PublicWeb:
         return {**preview, "expected_state_sha256": current_sha, "enabled": True, "changed": True,
                 "certificate_verified": config["acme_environment"] == "production"}
 
-    def disable(self, expected):
+    def disable(self, expected: object) -> WebResponse:
         expected = validate_expected(expected)
         with self.lock():
             self.source()
@@ -904,7 +946,7 @@ class PublicWeb:
             return {"protocol": 1, "ok": True, "enabled": False, "changed": True, "expected_state_sha256": None}
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     action = (sys.argv[1:] if argv is None else argv)
     try:
         require(os.geteuid() == 0, "ROOT_REQUIRED")

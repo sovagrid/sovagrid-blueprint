@@ -376,7 +376,8 @@ def runtime_supported():
         python = subprocess.run(['/usr/bin/python3', '-B', '-I', '-c',
                                  'import sys; sys.exit(0 if sys.version_info >= tuple(map(int, sys.argv[1].split("."))) else 1)', SOVAGRID_MIN_PYTHON],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-        if python.returncode != 0: return False
+        if python.returncode != 0:
+            return False
         version = subprocess.run(['/usr/bin/systemctl', 'show', '--property=Version', '--value'], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
         match = re.match(rb'([0-9]+)', version.stdout[:256])

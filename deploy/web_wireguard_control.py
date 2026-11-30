@@ -9,12 +9,17 @@ bridge never accepts a command, path, unit, interface, or profile from Web.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import json
 import re
 
 from sovagrid_connect.agent_rpc import RPCError
 from sovagrid_connect.core import ConnectionOptions
-from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+if TYPE_CHECKING:
+    from deploy.web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+else:
+    from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
 
 
 SHA = re.compile(r"[0-9a-f]{64}\Z")

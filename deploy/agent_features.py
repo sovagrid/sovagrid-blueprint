@@ -58,7 +58,7 @@ class FeatureError(Exception):
         super().__init__(code)
 
 
-def need(value, code="OWNERSHIP_CONFLICT"):
+def need(value: object, code: str = 'OWNERSHIP_CONFLICT') -> None:
     if not value:
         raise FeatureError(code)
 

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
 # SOVAGRID_REMOTE_UPDATE_WORKER_V1: vendored transaction engine from Connect.
+from __future__ import annotations
+
 import base64
 import binascii
 import contextlib
@@ -27,6 +29,34 @@ import tarfile
 import threading
 import time
 import urllib.request
+from collections.abc import Iterator, Mapping, Sequence
+from types import FrameType
+from typing import IO, Literal, NoReturn, TypedDict, cast, overload
+
+
+class UnitState(TypedDict):
+    active: bool
+    enabled: bool
+
+
+class GatewayBefore(TypedDict):
+    container_ids: list[str]
+    image: str | None
+
+
+class UpdateStateFields(TypedDict):
+    phase: str
+    old_manifest: str
+    images: dict[str, str]
+    units: dict[str, UnitState]
+    expected_units: list[str]
+
+
+class UpdateState(UpdateStateFields, total=False):
+    candidate: str
+    snapshot_layout: str
+    gateway_before: GatewayBefore
+    errors: list[str]
 
 ROOT = Path('/')
 SOVAGRID_MIN_PYTHON = '3.10'
@@ -161,7 +191,7 @@ SNAPSHOT = SSH_GATEWAY_SNAPSHOT + (
 MAX_BACKUP = 4 * 1024**3
 MAX_FAILURE_LOG = 2 * 1024**2
 MAX_FAILURE_LOGS = 5
-ACTIVE_CHILD = None
+ACTIVE_CHILD: subprocess.Popen[bytes] | None = None
 HUB_ONLY_FOOTPRINTS = (
     '/var/lib/sovagrid-promotion',
     '/opt/sovagrid-agent-local', '/etc/sovagrid-local',
@@ -181,20 +211,20 @@ AGENT_IDLE_FIELDS = frozenset(('jobs_inflight', 'file_operations', 'terminal_ses
 class UpdateFailure(Exception):
     pass
 
-def path(value):
+def path(value: str) -> Path:
     return ROOT / value.lstrip('/')
 
-def emit(value):
+def emit(value: object) -> None:
     try:
         print(value, flush=True)
     except BrokenPipeError:
         pass
 
-def fail(code):
+def fail(code: str) -> NoReturn:
     emit('SG_UPDATE_REFUSE:' + code)
     raise UpdateFailure(code)
 
-def command(args, *, timeout=120, check=True, env=None, stdout=None, pass_fds=()):
+def command(args: Sequence[str], *, timeout: float = 120, check: bool = True, env: Mapping[str, str] | None = None, stdout: IO[bytes] | int | None = None, pass_fds: Sequence[int] = ()) -> int:
     global ACTIVE_CHILD
     try:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stdout or subprocess.DEVNULL,
@@ -219,14 +249,14 @@ def command(args, *, timeout=120, check=True, env=None, stdout=None, pass_fds=()
         raise UpdateFailure('command failed: ' + str(args[0]))
     return code
 
-def sha256_file(value):
+def sha256_file(value: str | os.PathLike[str]) -> str:
     digest = hashlib.sha256()
     with open(value, 'rb') as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest()
 
-def safe_tree(root, *, private=False):
+def safe_tree(root: Path, *, private: bool = False) -> None:
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
         raise UpdateFailure('unsafe source directory')
@@ -243,16 +273,16 @@ def safe_tree(root, *, private=False):
             if name in files and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
                 raise UpdateFailure('unsafe source file type')
 
-def private_candidate_root(root):
+def private_candidate_root(root: Path) -> None:
     if (not root.is_dir() or root.is_symlink() or root.stat().st_uid != 0 or
             stat.S_IMODE(root.stat().st_mode) != 0o700):
         fail('CANDIDATE')
 
-def validate_lock(info):
+def validate_lock(info: os.stat_result) -> None:
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
         fail('STATE')
 
-def source_manifest(root, *, allow_generated=False):
+def source_manifest(root: Path, *, allow_generated: bool = False) -> tuple[str, dict[str, str]]:
     safe_tree(root)
     if not allow_generated:
         for parent, dirs, files in os.walk(root, followlinks=False):
@@ -311,7 +341,7 @@ def source_manifest(root, *, allow_generated=False):
         commits[component] = commit
     return hashlib.sha256(raw).hexdigest(), commits
 
-def candidate_source(digest):
+def candidate_source(digest: str) -> tuple[Path, dict[str, str]]:
     if not re.fullmatch(r'[0-9a-f]{64}', digest):
         fail('HASH')
     root = path('/opt/sovagrid-candidates') / digest
@@ -326,7 +356,7 @@ def candidate_source(digest):
     source = root / 'source'
     manifest_digest, commits = source_manifest(source)
     # Recheck that the staged source is exactly what was in the pinned archive.
-    seen = set()
+    seen: set[str] = set()
     files_seen = set()
     dirs_seen = set()
     manifest_bytes = None
@@ -361,7 +391,7 @@ def candidate_source(digest):
         fail('CANDIDATE')
     return source, commits
 
-def managed_routing_enabled():
+def managed_routing_enabled() -> bool:
     root = path('/etc/sovagrid-vpn-routing')
     policy = root / 'policy.json'
     unit = '/etc/systemd/system/' + ROUTING_UNIT
@@ -375,7 +405,7 @@ def managed_routing_enabled():
         if any(path(item).exists() or path(item).is_symlink() for item in (unit, sysctl)):
             fail('STATE')
         return False
-    def unique(pairs):
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result = {}
         for key, value in pairs:
             if key in result:
@@ -388,7 +418,7 @@ def managed_routing_enabled():
                             object_pairs_hook=unique)
     except (ValueError, UnicodeError, TypeError):
         fail('STATE')
-    def valid_names(names):
+    def valid_names(names: object) -> bool:
         return (isinstance(names, list) and len(names) <= 64 and
                 all(isinstance(name, str) and re.fullmatch(r'[a-z][a-z0-9-]{1,31}', name)
                     for name in names) and names == sorted(set(names)))
@@ -407,7 +437,7 @@ def managed_routing_enabled():
         fail('STATE')
     return enabled
 
-def managed_flags():
+def managed_flags() -> tuple[list[str], list[str]]:
     config = json.loads(path('/etc/sovagrid/agent.json').read_text())
     if not isinstance(config, dict):
         fail('STATE')
@@ -469,10 +499,10 @@ def managed_flags():
                                 timeout=10, check=True).stdout.split()
         if 'systemd-journal' in groups or 'adm' in groups:
             fail('STATE')
-        units = config.get('journal_units')
-        if (config.get('allow_systemd_journal') is not True or not isinstance(units, list) or
-                not 1 <= len(units) <= 16 or len(set(units)) != len(units) or
-                any(not isinstance(unit, str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{1,96}\.service', unit) for unit in units)):
+        journal_units = config.get('journal_units')
+        if (config.get('allow_systemd_journal') is not True or not isinstance(journal_units, list) or
+                not 1 <= len(journal_units) <= 16 or len(set(journal_units)) != len(journal_units) or
+                any(not isinstance(unit, str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{1,96}\.service', unit) for unit in journal_units)):
             fail('STATE')
         policy_file = path('/etc/sovagrid-journal/units.json')
         info = policy_file.lstat()
@@ -480,10 +510,10 @@ def managed_flags():
                 stat.S_IMODE(info.st_mode) != 0o640):
             fail('STATE')
         policy = json.loads(policy_file.read_text())
-        if policy != {'units': units}:
+        if policy != {'units': journal_units}:
             fail('STATE')
         flags.append('--with-journal')
-        for unit in units:
+        for unit in journal_units:
             flags += ['--journal-unit', unit]
         expected.append('sovagrid-journal-control.socket')
     if container_marker.is_file():
@@ -499,22 +529,22 @@ def managed_flags():
                 file_info.st_gid != folder_info.st_gid or stat.S_IMODE(file_info.st_mode) != 0o640 or
                 file_info.st_nlink != 1):
             fail('STATE')
-        groups = subprocess.run(['id', '-g', 'sovagrid'], capture_output=True, text=True,
+        primary_group = subprocess.run(['id', '-g', 'sovagrid'], capture_output=True, text=True,
                                 timeout=10, check=True).stdout.strip()
-        if str(folder_info.st_gid) != groups:
+        if str(folder_info.st_gid) != primary_group:
             fail('STATE')
         flags.append('--with-containers')
         expected.append('sovagrid-container-inventory.timer')
     return flags, expected
 
-def candidate_web_asset_helper_present(source, script):
+def candidate_web_asset_helper_present(source: Path, script: bytes) -> bool:
     if WEB_ASSET_LAYOUT_MARKER not in script.splitlines():
         return True
     helper = source / WEB_ASSET_LAYOUT_HELPER
     return helper.is_file() and not helper.is_symlink()
 
 
-def candidate_web_assets_present(source, *, restore=False):
+def candidate_web_assets_present(source: Path, *, restore: bool = False) -> bool:
     # Read the layout policy from the installed worker's sibling, never from
     # executable code in the candidate. run_path also works under python -I.
     try:
@@ -526,7 +556,7 @@ def candidate_web_assets_present(source, *, restore=False):
     return True
 
 
-def candidate_security_compatible(source):
+def candidate_security_compatible(source: Path) -> bool:
     """Compare the live Hub's persisted security state with a verified candidate."""
     try:
         security = runpy.run_path(str(Path(__file__).with_name('managed_security_state.py')))
@@ -535,13 +565,14 @@ def candidate_security_compatible(source):
             return True  # Installation layout checks separately require a database on an existing Hub.
         if database.is_symlink():
             return False
-        required = security['inspect_database'](database, uid=HUB_UID, gid=HUB_GID)
-        return required <= security['bundle_supports'](source)
+        required: frozenset[str] = security['inspect_database'](database, uid=HUB_UID, gid=HUB_GID)
+        supported: frozenset[str] = security['bundle_supports'](source)
+        return required <= supported
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
-def candidate_monitoring_compatible(source):
+def candidate_monitoring_compatible(source: Path) -> bool:
     if not os.path.lexists(path('/var/lib/sovagrid-monitoring')):
         return True
     required = {
@@ -558,13 +589,13 @@ def candidate_monitoring_compatible(source):
         return False
 
 
-def managed_monitoring_lifecycle(source, operation):
+def managed_monitoring_lifecycle(source: Path, operation: str) -> None:
     if os.path.lexists(path('/var/lib/sovagrid-monitoring')):
         helper = source / 'sovagrid-blueprint/deploy/managed_monitoring.py'
         command(['python3', '-B', '-I', str(helper), operation], timeout=265)
 
 
-def candidate_features_compatible(source, flags):
+def candidate_features_compatible(source: Path, flags: Sequence[str]) -> None:
     script = (source / 'sovagrid-blueprint/run.sh').read_bytes()
     if (not candidate_web_asset_helper_present(source, script) or not candidate_security_compatible(source)
             or not candidate_monitoring_compatible(source)):
@@ -684,7 +715,13 @@ def candidate_features_compatible(source, flags):
                 (source / 'sovagrid-web/deploy/Caddyfile.container').read_bytes()):
             fail('COMPAT')
 
-def public_path(value, *, directory=False, private=False, limit=4096):
+@overload
+def public_path(value: str, *, directory: Literal[True], private: bool = False, limit: int = 4096) -> None: ...
+
+@overload
+def public_path(value: str, *, directory: Literal[False] = False, private: bool = False, limit: int = 4096) -> bytes: ...
+
+def public_path(value: str, *, directory: bool = False, private: bool = False, limit: int = 4096) -> bytes | None:
     item = path(value)
     # Check every component below ROOT, including bind-mount ancestors.
     relative = item.relative_to(ROOT)
@@ -704,7 +741,7 @@ def public_path(value, *, directory=False, private=False, limit=4096):
         fail('STATE')
     return item.read_bytes()
 
-def backup_broker_enabled():
+def backup_broker_enabled() -> bool:
     marker = path(BACKUP_BROKER_MARKER)
     units = tuple(path('/etc/systemd/system/' + unit) for unit in BACKUP_BROKER_UNITS)
     ledger = path(BACKUP_BROKER_LEDGER)
@@ -738,7 +775,7 @@ def backup_broker_enabled():
         fail('STATE')
     return False
 
-def backup_broker_socket_ready():
+def backup_broker_socket_ready() -> None:
     if not backup_broker_enabled():
         return
     try:
@@ -752,7 +789,7 @@ def backup_broker_socket_ready():
             (endpoint.st_uid, endpoint.st_gid, stat.S_IMODE(endpoint.st_mode)) != (0, 10001, 0o660)):
         fail('STATE')
 
-def web_agent_managed():
+def web_agent_managed() -> bool:
     marker = path(WEB_AGENT_MARKER)
     private = path(WEB_AGENT_DIR)
     units = tuple(path('/etc/systemd/system/' + unit) for unit in WEB_AGENT_UNITS)
@@ -782,7 +819,7 @@ def web_agent_managed():
         public_path('/etc/systemd/system/' + unit, limit=8192)
     return True
 
-def web_restore_managed():
+def web_restore_managed() -> bool:
     namespace = path(WEB_RESTORE_DIR)
     if not namespace.exists() and not namespace.is_symlink():
         return False
@@ -791,7 +828,7 @@ def web_restore_managed():
         fail('STATE')
     return True
 
-def web_agent_socket_ready():
+def web_agent_socket_ready() -> None:
     if not web_agent_managed():
         return
     try:
@@ -805,7 +842,7 @@ def web_agent_socket_ready():
             (endpoint.st_uid, endpoint.st_gid, stat.S_IMODE(endpoint.st_mode)) != (0, 10005, 0o660)):
         fail('STATE')
 
-def web_agent_service_ready():
+def web_agent_service_ready() -> bool:
     """A healthy socket-activated broker may be inactive before its first request."""
     result = subprocess.run(['systemctl', 'show', '--property=LoadState', '--property=ActiveState',
                              WEB_AGENT_UNITS[1]],
@@ -815,7 +852,7 @@ def web_agent_service_ready():
             bool(fields & {'ActiveState=active', 'ActiveState=inactive'}))
 
 
-def public_web_overlay():
+def public_web_overlay() -> str | None:
     base = '/etc/sovagrid/public-web'
     if not path(base).exists() and not path(base).is_symlink():
         return None
@@ -825,14 +862,14 @@ def public_web_overlay():
             fail('STATE')
         if not path(base + '/state.json').exists() and not path(base + '/state.json').is_symlink():
             return None
-        def unique(pairs):
+        def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
             result = {}
             for key, value in pairs:
                 if key in result:
                     fail('STATE')
                 result[key] = value
             return result
-        def constant(_value):
+        def constant(_value: str) -> NoReturn:
             fail('STATE')
         value = json.loads(public_path(base + '/state.json', private=True), object_pairs_hook=unique, parse_constant=constant)
         legacy_config = {'mode', 'address', 'acme_environment'}
@@ -844,6 +881,7 @@ def public_web_overlay():
         valid_layout = (isinstance(config, dict) and isinstance(file_hashes, dict) and
                         (set(config), set(file_hashes)) in ((legacy_config, legacy_files),
                                                              (current_config, current_files)))
+        config = cast(dict[str, object], config)
         if (not isinstance(value, dict) or set(value) != {'protocol', 'generation', 'config', 'sha256'} or
                 type(value['protocol']) is not int or value['protocol'] != 1 or
                 not isinstance(value['generation'], str) or not re.fullmatch(r'[0-9a-f]{32}', value['generation']) or
@@ -868,7 +906,7 @@ def public_web_overlay():
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         fail('STATE')
 
-def local_web_overlay():
+def local_web_overlay() -> str | None:
     """Pin the immutable loopback route before any Compose or updater action."""
     base = '/etc/sovagrid/local-web'
     if not path(base).exists() and not path(base).is_symlink():
@@ -879,7 +917,7 @@ def local_web_overlay():
             fail('STATE')
         if not path(base + '/state.json').exists() and not path(base + '/state.json').is_symlink():
             return None
-        def unique(pairs):
+        def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
             value = {}
             for key, item in pairs:
                 if key in value:
@@ -914,7 +952,7 @@ def local_web_overlay():
         fail('STATE')
 
 @contextlib.contextmanager
-def public_web_lock():
+def public_web_lock() -> Iterator[None]:
     import fcntl
     public_path('/var/lib/sovagrid', directory=True)
     # This directory itself is outside SNAPSHOT, so restore cannot replace the
@@ -929,7 +967,7 @@ def public_web_lock():
 
 
 @contextlib.contextmanager
-def web_agent_snapshot_lock():
+def web_agent_snapshot_lock() -> Iterator[None]:
     """Wait for a reviewed enrollment to finish before freezing its journal."""
     import fcntl
     if not web_agent_managed():
@@ -962,7 +1000,7 @@ def web_agent_snapshot_lock():
 
 
 @contextlib.contextmanager
-def service_setup_lock():
+def service_setup_lock() -> Iterator[None]:
     """Keep setup from replacing policy or units during a rollback snapshot."""
     import fcntl
     target = path('/etc/sovagrid-service-setup.lock')
@@ -988,7 +1026,7 @@ def service_setup_lock():
         os.close(descriptor)
 
 @contextlib.contextmanager
-def managed_vpn_locks():
+def managed_vpn_locks() -> Iterator[None]:
     """Freeze managed VPN state, then routing policy, during the snapshot."""
     import fcntl
     for directory in (path('/var/lib/sovagrid-vpn'), path('/etc/sovagrid-vpn-routing')):
@@ -1019,7 +1057,7 @@ def managed_vpn_locks():
         yield
 
 
-def refresh_service_units(old_source, new_source, unit_states):
+def refresh_service_units(old_source: Path, new_source: Path, unit_states: dict[str, UnitState]) -> None:
     """Advance only previously installed, exact broker units with Agent code."""
     changed = False
     for name in SERVICE_UNITS:
@@ -1055,7 +1093,7 @@ def refresh_service_units(old_source, new_source, unit_states):
     if changed:
         command(['systemctl', 'daemon-reload'], timeout=30)
 
-def compose_args(source, *, allow_missing_backup_overlay=False):
+def compose_args(source: Path, *, allow_missing_backup_overlay: bool = False) -> tuple[list[str], dict[str, str]]:
     args = ['docker', 'compose', '--env-file', '/etc/sovagrid/deploy.env',
             '-f', str(source / 'sovagrid-blueprint/deploy/compose.yaml')]
     env = os.environ.copy()
@@ -1083,7 +1121,7 @@ def compose_args(source, *, allow_missing_backup_overlay=False):
         args += ['-f', local_overlay]
     return args, env
 
-def rollback_stop_compose_args(source, folder, snapshot, phase):
+def rollback_stop_compose_args(source: Path, folder: Path, snapshot: Sequence[str], phase: str) -> tuple[list[str], dict[str, str]]:
     """Stop the old project without parsing candidate-controlled overlays.
 
     The base Compose file contains Hub, Web and SSH gateway. Once a durable
@@ -1101,7 +1139,7 @@ def rollback_stop_compose_args(source, folder, snapshot, phase):
     return (['docker', 'compose', '--env-file', str(env_file),
              '-f', str(source / 'sovagrid-blueprint/deploy/compose.yaml')], os.environ.copy())
 
-def ssh_gateway_managed():
+def ssh_gateway_managed() -> bool:
     marker = path(SSH_GATEWAY_MARKER)
     if not os.path.lexists(marker):
         return False
@@ -1122,10 +1160,10 @@ def ssh_gateway_managed():
         fail('STATE')
     return True
 
-def compose_services():
+def compose_services() -> tuple[str, ...]:
     return BASE_COMPOSE_SERVICES + ((SSH_GATEWAY_SERVICE,) if ssh_gateway_managed() else ())
 
-def gateway_prior_state():
+def gateway_prior_state() -> GatewayBefore:
     """Record the exact gateway artifacts before a three-service transaction."""
     result = subprocess.run(
         ['docker', 'ps', '-a', '--no-trunc',
@@ -1147,17 +1185,17 @@ def gateway_prior_state():
     return {'container_ids': ids, 'image': image.stdout.strip() if image.returncode == 0 else None}
 
 class _NoLoopbackRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
 
 
-def _loopback_opener(context=None):
+def _loopback_opener(context: ssl.SSLContext | None = None) -> urllib.request.OpenerDirector:
     # Keep the updater's local postchecks independent of candidate code and env proxies.
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoLoopbackRedirect(),
                                      urllib.request.HTTPSHandler(context=context))
 
 
-def browser_ssh_route_health():
+def browser_ssh_route_health() -> None:
     request = urllib.request.Request(
         'http://127.0.0.1:8766/api/v1/browser-ssh/host-key', data=b'{}',
         headers={'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:8766'},
@@ -1195,7 +1233,7 @@ def browser_ssh_route_health():
     except (ValueError, UnicodeDecodeError, TypeError, binascii.Error) as exc:
         raise UpdateFailure('browser SSH route reply invalid') from exc
 
-def health(source, expected_units):
+def health(source: Path, expected_units: Sequence[str]) -> None:
     for unit in expected_units:
         if command(['systemctl', 'is-active', '--quiet', unit], timeout=10, check=False):
             raise UpdateFailure('inactive unit: ' + unit)
@@ -1250,7 +1288,7 @@ def health(source, expected_units):
     source_manifest(source, allow_generated=True)
 
 
-def wait_recreated_container_health(images, *, timeout=40):
+def wait_recreated_container_health(images: Mapping[str, str], *, timeout: float = 40) -> None:
     """Wait for recreated Hub/gateway healthchecks before rollback postchecks.
 
     Compose `up -d` returns while a new gateway may still be `starting`.
@@ -1284,7 +1322,7 @@ def wait_recreated_container_health(images, *, timeout=40):
             raise UpdateFailure('recreated container health timeout: ' + ','.join(pending))
         time.sleep(min(1, remaining))
 
-def safe_snapshot_item(item):
+def safe_snapshot_item(item: Path) -> int:
     if not item.exists() and not item.is_symlink():
         return 0
     total = 0
@@ -1299,16 +1337,16 @@ def safe_snapshot_item(item):
             total += info.st_size
     return total
 
-def copy_item(source, destination):
+def copy_item(source: Path, destination: Path) -> None:
     command(['cp', '-a', '--reflink=auto', '--', str(source), str(destination)], timeout=300)
 
-def remove_item(item):
+def remove_item(item: Path) -> None:
     if item.is_symlink() or item.is_file():
         item.unlink()
     elif item.is_dir():
         shutil.rmtree(item)
 
-def state_write(folder, state):
+def state_write(folder: Path, state: UpdateState) -> None:
     temporary = folder / '.state.new'
     with temporary.open('w') as stream:
         json.dump(state, stream, sort_keys=True)
@@ -1322,21 +1360,21 @@ def state_write(folder, state):
     finally:
         os.close(fd)
 
-def validate_private_install_log(info):
+def validate_private_install_log(info: os.stat_result) -> None:
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
             stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise UpdateFailure('unsafe installation log')
 
-def secure_log_fd(fd):
+def secure_log_fd(fd: int) -> None:
     os.fchown(fd, 0, 0)
     os.fchmod(fd, 0o600)
 
-def validate_private_log_dir(info):
+def validate_private_log_dir(info: os.stat_result) -> None:
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or
             stat.S_IMODE(info.st_mode) != 0o700):
         raise UpdateFailure('unsafe failure log directory')
 
-def preserve_install_log(folder):
+def preserve_install_log(folder: Path) -> bool:
     source = folder / 'install.log'
     try:
         info = source.lstat()
@@ -1411,7 +1449,7 @@ def preserve_install_log(folder):
         emit('SG_APPLY_STAGE:CLEANUP_INCOMPLETE')
     return True
 
-def finalize_rollback(folder):
+def finalize_rollback(folder: Path) -> None:
     try:
         preserve_install_log(folder)
     except (OSError, UpdateFailure):
@@ -1421,7 +1459,7 @@ def finalize_rollback(folder):
     except OSError:
         emit('SG_APPLY_STAGE:CLEANUP_INCOMPLETE')
 
-def remove_new_gateway_on_rollback(prior_ids=()):
+def remove_new_gateway_on_rollback(prior_ids: Sequence[str] = ()) -> None:
     """Remove only gateway containers absent from the pre-update inventory."""
     result = subprocess.run(
         ['docker', 'ps', '-a', '--no-trunc',
@@ -1446,7 +1484,7 @@ def remove_new_gateway_on_rollback(prior_ids=()):
             raise UpdateFailure('SSH gateway container labels changed')
         command(['docker', 'rm', '-f', identity], timeout=30)
 
-def restore(folder, state):
+def restore(folder: Path, state: UpdateState) -> bool:
     errors = []
     layout = state.get('snapshot_layout', 'legacy')
     if layout not in ('legacy', 'release_feed_v1', 'service_control_v1', 'routing_v1',
@@ -1514,7 +1552,7 @@ def restore(folder, state):
                         check=False)
         command(['systemctl', 'daemon-reload'])
         for unit in units:
-            was = state['units'].get(unit, {})
+            was: Mapping[str, object] = state['units'].get(unit, {})
             if was.get('enabled'):
                 command(['systemctl', 'enable', unit], timeout=30)
             else:
@@ -1535,17 +1573,18 @@ def restore(folder, state):
         for unit in units:
             if unit in (BACKUP_BROKER_UNITS[0], WEB_AGENT_UNITS[0]):
                 continue  # These sockets were activated before their container bind mounts.
+            prior_unit: Mapping[str, object] = state['units'].get(unit, {})
             if unit == ROUTING_UNIT:
                 # The updater holds the same VPN locks as routing sync. A
                 # restart here would wait on those locks and deadlock.
-                if state['units'].get(unit, {}).get('active') and \
+                if prior_unit.get('active') and \
                         command(['systemctl', 'is-active', '--quiet', unit], timeout=10,
                                 check=False):
                     raise UpdateFailure('routing service lost activity during rollback')
-                if not state['units'].get(unit, {}).get('active'):
+                if not prior_unit.get('active'):
                     command(['systemctl', 'stop', unit], timeout=30, check=False)
                 continue
-            if state['units'].get(unit, {}).get('active'):
+            if prior_unit.get('active'):
                 command(['systemctl', 'restart', unit], timeout=60)
             else:
                 command(['systemctl', 'stop', unit], timeout=30, check=False)
@@ -1569,14 +1608,15 @@ def restore(folder, state):
     emit('SG_APPLY_STAGE:ROLLED_BACK')
     return True
 
-def runtime_supported():
+def runtime_supported() -> bool:
     if sys.platform != 'linux' or sys.version_info < tuple(map(int, SOVAGRID_MIN_PYTHON.split('.'))) or not path('/proc/self').is_dir() or not path('/run/systemd/system').is_dir():
         return False
     try:
         python = subprocess.run(['/usr/bin/python3', '-B', '-I', '-c',
                                  'import sys; sys.exit(0 if sys.version_info >= tuple(map(int, sys.argv[1].split("."))) else 1)', SOVAGRID_MIN_PYTHON],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-        if python.returncode != 0: return False
+        if python.returncode != 0:
+            return False
         version = subprocess.run(['/usr/bin/systemctl', 'show', '--property=Version', '--value'], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
         match = re.match(rb'([0-9]+)', version.stdout[:256])
@@ -1587,7 +1627,7 @@ def runtime_supported():
     except (OSError, subprocess.TimeoutExpired):
         return False
 
-def inspect_state():
+def inspect_state() -> tuple[Path, str, dict[str, str], list[str], list[str]]:
     refuse_hub_only_layout()
     if os.geteuid() != 0 or not runtime_supported():
         fail('HOST')
@@ -1603,14 +1643,14 @@ def inspect_state():
     health(source, expected)
     return source, manifest, commits, flags, expected
 
-def refuse_hub_only_layout():
+def refuse_hub_only_layout() -> None:
     # A full-server transaction must never reinterpret an independent Agent
     # or an interrupted promotion as a local full installation.
     if any(os.path.lexists(path(item)) for item in HUB_ONLY_FOOTPRINTS):
         fail('HUB_ONLY_LAYOUT')
 
 
-def preview():
+def preview() -> None:
     refuse_hub_only_layout()
     source, digest, commits, flags, expected = inspect_state()
     emit('SG_CURRENT_MANIFEST:' + digest)
@@ -1618,7 +1658,7 @@ def preview():
         emit('SG_CURRENT_COMMIT:' + name + ':' + commits[name])
     emit('SG_VERSION_PREFLIGHT:OK')
 
-def preflight(candidate_digest, expected_manifest):
+def preflight(candidate_digest: str, expected_manifest: str) -> None:
     refuse_hub_only_layout()
     if not re.fullmatch(r'[0-9a-f]{64}', expected_manifest):
         fail('VERSION')
@@ -1633,7 +1673,7 @@ def preflight(candidate_digest, expected_manifest):
     candidate_features_compatible(staged, flags)
     emit('SG_UPDATE_PREFLIGHT:OK')
 
-def _agent_unit_property(name):
+def _agent_unit_property(name: str) -> str:
     try:
         value = subprocess.run(['systemctl', 'show', '-P', name, AGENT_UNIT],
                                capture_output=True, text=True, check=True, timeout=10).stdout.strip()
@@ -1644,7 +1684,7 @@ def _agent_unit_property(name):
     return value
 
 
-def _agent_unit_active():
+def _agent_unit_active() -> bool:
     try:
         return subprocess.run(['systemctl', 'is-active', '--quiet', AGENT_UNIT],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1653,7 +1693,7 @@ def _agent_unit_active():
         fail('STATE')
 
 
-def _agent_identity():
+def _agent_identity() -> tuple[int, int, int]:
     if _agent_unit_property('User') != 'sovagrid' or _agent_unit_property('Group') != 'sovagrid':
         fail('STATE')
     try:
@@ -1670,7 +1710,7 @@ def _agent_identity():
     return pid, uid, gid
 
 
-def _agent_control_path(uid):
+def _agent_control_path(uid: int) -> tuple[Path, tuple[int, int]]:
     parent = path('/run/sovagrid-agent-control')
     endpoint = path(AGENT_CONTROL)
     try:
@@ -1690,7 +1730,7 @@ def _agent_control_path(uid):
     return endpoint, (socket_info.st_dev, socket_info.st_ino)
 
 
-def _agent_peercred(connection):
+def _agent_peercred(connection: socket.socket) -> tuple[int, int, int]:
     if sys.platform != 'linux' or not hasattr(socket, 'SO_PEERCRED'):
         fail('STATE')
     try:
@@ -1701,7 +1741,7 @@ def _agent_peercred(connection):
         fail('STATE')
 
 
-def _agent_control_line(connection, *, limit=512, quiet=False):
+def _agent_control_line(connection: socket.socket, *, limit: int = 512, quiet: bool = False) -> bytes:
     line = bytearray()
     try:
         while len(line) < limit:
@@ -1720,10 +1760,10 @@ def _agent_control_line(connection, *, limit=512, quiet=False):
     fail('STATE')
 
 
-def _agent_idle_ack(raw, pid):
+def _agent_idle_ack(raw: bytes, pid: int) -> str:
     if raw == b'BUSY 1\n':
         fail('BUSY')
-    def unique(pairs):
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result = {}
         for key, value in pairs:
             if key in result:
@@ -1754,7 +1794,7 @@ class _AgentIdleGuard:
     before stopping Agent; a lost ACK fails the update before source switch.
     """
 
-    def __init__(self, connection, *, pid, uid, gid, epoch, endpoint_identity):
+    def __init__(self, connection: socket.socket, *, pid: int, uid: int, gid: int, epoch: str, endpoint_identity: tuple[int, int]) -> None:
         self.connection = connection
         self.pid, self.uid, self.gid = pid, uid, gid
         self.epoch = epoch
@@ -1768,7 +1808,7 @@ class _AgentIdleGuard:
         self._thread = threading.Thread(target=self._heartbeat, daemon=True,
                                         name='sovagrid-agent-idle-holder')
 
-    def start(self):
+    def start(self) -> _AgentIdleGuard:
         try:
             self._ping()
         except UpdateFailure:
@@ -1776,7 +1816,7 @@ class _AgentIdleGuard:
         self._thread.start()
         return self
 
-    def _ping(self):
+    def _ping(self) -> None:
         self.connection.settimeout(5)
         try:
             self.connection.sendall(b'PING 1\n')
@@ -1788,7 +1828,7 @@ class _AgentIdleGuard:
         with self._mutex:
             self._last_pong = time.monotonic()
 
-    def _heartbeat(self):
+    def _heartbeat(self) -> None:
         while not self._stop.wait(10):
             try:
                 self._ping()
@@ -1797,7 +1837,7 @@ class _AgentIdleGuard:
                     self._failed = True
                 return
 
-    def assert_held(self):
+    def assert_held(self) -> None:
         with self._mutex:
             failed, last_pong = self._failed, self._last_pong
         if (failed or not self._thread.is_alive() or time.monotonic() - last_pong > 25 or
@@ -1812,15 +1852,15 @@ class _AgentIdleGuard:
         if not stat.S_ISSOCK(info.st_mode) or (info.st_dev, info.st_ino) != self.endpoint_identity:
             fail('STATE')
 
-    def begin_stop(self):
+    def begin_stop(self) -> None:
         self.assert_held()
         self._agent_stopping = True
 
-    def confirm_stopped(self):
+    def confirm_stopped(self) -> None:
         if not self._agent_stopping or _agent_unit_active() or _agent_unit_property('MainPID') != '0':
             fail('STATE')
 
-    def close(self):
+    def close(self) -> None:
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=6)
@@ -1835,7 +1875,7 @@ class _AgentIdleGuard:
 
 
 @contextlib.contextmanager
-def automatic_agent_quiescence():
+def automatic_agent_quiescence() -> Iterator[_AgentIdleGuard]:
     if sys.platform != 'linux' or os.geteuid() != 0:
         fail('STATE')
     pid, uid, gid = _agent_identity()
@@ -1871,7 +1911,7 @@ def automatic_agent_quiescence():
             connection.close()
 
 
-def _automatic_idle_busy(db):
+def _automatic_idle_busy(db: sqlite3.Connection) -> bool:
     now = int(time.time())
     # A recently expired browser session may still own an in-memory PTY.
     return bool(
@@ -1882,14 +1922,14 @@ def _automatic_idle_busy(db):
 
 
 class _IdleBarrierHolder:
-    def __init__(self, pid, release_fd, database, info):
+    def __init__(self, pid: int, release_fd: int, database: Path, info: os.stat_result) -> None:
         self.pid = pid
-        self.release_fd = release_fd
+        self.release_fd: int | None = release_fd
         self.database = database
         self.identity = (info.st_dev, info.st_ino, info.st_uid, info.st_gid)
         self.reaped = False
 
-    def assert_held(self):
+    def assert_held(self) -> None:
         if self.reaped:
             fail('STATE')
         ended, _status = os.waitpid(self.pid, os.WNOHANG)
@@ -1904,7 +1944,7 @@ class _IdleBarrierHolder:
                 info.st_dev, info.st_ino, info.st_uid, info.st_gid) != self.identity:
             fail('STATE')
 
-    def close(self):
+    def close(self) -> None:
         if self.release_fd is not None:
             os.close(self.release_fd)
             self.release_fd = None
@@ -1923,7 +1963,7 @@ class _IdleBarrierHolder:
         self.reaped = True
 
 
-def _idle_barrier_child(database, ack_fd, release_fd):
+def _idle_barrier_child(database: Path, ack_fd: int, release_fd: int) -> NoReturn:
     """Hold the SQLite reservation with the same filesystem identity as Hub."""
     status = b'S'
     sent = False
@@ -1982,7 +2022,7 @@ def _idle_barrier_child(database, ack_fd, release_fd):
 
 
 @contextlib.contextmanager
-def automatic_idle_barrier():
+def automatic_idle_barrier() -> Iterator[_IdleBarrierHolder]:
     """Serialize the final idle read with Hub writes until its container stops.
 
     Hub uses BEGIN IMMEDIATE for login, jobs and agent writes. With the same
@@ -2039,7 +2079,7 @@ def automatic_idle_barrier():
         holder.close()
 
 @contextlib.contextmanager
-def installation_lock():
+def installation_lock() -> Iterator[int]:
     """Serialize source switch, install and rollback with clean-host restore."""
     import fcntl
     target = path('/run/sovagrid-installation.lock')
@@ -2063,7 +2103,7 @@ def installation_lock():
     finally:
         os.close(descriptor)
 
-def apply(candidate_digest, expected_manifest, *, automatic=False):
+def apply(candidate_digest: str, expected_manifest: str, *, automatic: bool = False) -> None:
     # Refuse malformed input before creating even the transient lock.
     if not re.fullmatch(r'[0-9a-f]{64}', expected_manifest):
         fail('VERSION')
@@ -2074,7 +2114,7 @@ def apply(candidate_digest, expected_manifest, *, automatic=False):
                              installation_descriptor=installation_descriptor)
 
 
-def _apply_locked(candidate_digest, expected_manifest, *, automatic=False, installation_descriptor):
+def _apply_locked(candidate_digest: str, expected_manifest: str, *, automatic: bool = False, installation_descriptor: int) -> None:
     import fcntl
     if not re.fullmatch(r'[0-9a-f]{64}', expected_manifest):
         fail('VERSION')
@@ -2097,7 +2137,7 @@ def _apply_locked(candidate_digest, expected_manifest, *, automatic=False, insta
         for pending in sorted(transactions.iterdir()):
             if not pending.is_dir() or pending.is_symlink():
                 fail('STATE')
-            state = json.loads((pending / 'state.json').read_text())
+            state: UpdateState = json.loads((pending / 'state.json').read_text())
             if state['phase'] not in ('committed', 'rolled_back'):
                 emit('SG_APPLY_STAGE:RECOVERING')
                 if not restore(pending, state):
@@ -2124,7 +2164,7 @@ def _apply_locked(candidate_digest, expected_manifest, *, automatic=False, insta
             result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', 'sovagrid-' + service + ':local'],
                                     capture_output=True, text=True, timeout=10, check=True)
             images[service] = result.stdout.strip()
-        unit_states = {unit: {
+        unit_states: dict[str, UnitState] = {unit: {
             'active': command(['systemctl', 'is-active', '--quiet', unit], timeout=10, check=False) == 0,
             'enabled': command(['systemctl', 'is-enabled', '--quiet', unit], timeout=10, check=False) == 0,
         } for unit in UNITS}
@@ -2160,6 +2200,8 @@ def _apply_locked(candidate_digest, expected_manifest, *, automatic=False, insta
             for service in images:
                 command(['docker', 'image', 'tag', images[service], 'sovagrid-' + service + ':rollback-' + candidate_digest[:12]])
             if automatic:
+                barrier = cast(_IdleBarrierHolder, barrier)
+                agent_guard = cast(_AgentIdleGuard, agent_guard)
                 args, env = compose_args(source)
                 # Stop Hub first and release the writer as soon as Docker
                 # confirms it exited. The remaining services can stop without
@@ -2247,7 +2289,9 @@ def _apply_locked(candidate_digest, expected_manifest, *, automatic=False, insta
                         timeout=30, check=old['enabled'])
                 command(['systemctl', 'restart' if old['active'] else 'stop', unit],
                         timeout=60, check=old['active'])
-            for state_name, action in (('active', 'is-active'), ('enabled', 'is-enabled')):
+            checks: tuple[tuple[Literal['active', 'enabled'], str], ...] = (
+                ('active', 'is-active'), ('enabled', 'is-enabled'))
+            for state_name, action in checks:
                 observed = command(['systemctl', action, '--quiet', ROUTING_UNIT],
                                    timeout=10, check=False) == 0
                 if observed != unit_states[ROUTING_UNIT][state_name]:
@@ -2277,7 +2321,7 @@ def _apply_locked(candidate_digest, expected_manifest, *, automatic=False, insta
         except (OSError, UpdateFailure):
             pass
 
-def interrupted(_number, _frame):
+def interrupted(_number: int, _frame: FrameType | None) -> NoReturn:
     if ACTIVE_CHILD is not None and ACTIVE_CHILD.poll() is None:
         try:
             os.killpg(ACTIVE_CHILD.pid, signal.SIGTERM)

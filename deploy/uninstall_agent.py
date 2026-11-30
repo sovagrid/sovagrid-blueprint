@@ -56,7 +56,7 @@ class Refused(Exception):
     pass
 
 
-def require(value, code="INVALID_REQUEST"):
+def require(value: object, code: str = 'INVALID_REQUEST') -> None:
     if not value:
         raise Refused(code)
 

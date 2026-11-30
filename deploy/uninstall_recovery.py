@@ -3,6 +3,8 @@
 """Resume checked file removal after the Hub and all its Agents have stopped."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import hashlib
 import json
 import os
@@ -12,8 +14,14 @@ import shutil
 import stat
 import tempfile
 
-import promote_agent_only as promotion
-import remote_update_worker as installed
+if TYPE_CHECKING:
+    from deploy import promote_agent_only as promotion
+else:
+    import promote_agent_only as promotion
+if TYPE_CHECKING:
+    from deploy import remote_update_worker as installed
+else:
+    import remote_update_worker as installed
 
 STATE = Path('/var/lib/.sovagrid-uninstall-recovery.json')
 MOUNTINFO = Path('/proc/self/mountinfo')
@@ -23,7 +31,7 @@ class RecoveryError(RuntimeError):
     pass
 
 
-def require(value, message):
+def require(value: object, message: str) -> None:
     if not value:
         raise RecoveryError(message)
 

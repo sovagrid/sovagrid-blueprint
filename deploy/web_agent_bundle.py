@@ -255,7 +255,8 @@ def _restore_bundle_pins(directory: Path, uid: int) -> set[Path] | None:
                 continue  # No advertised operation or remote work exists yet.
             raw, mode = _read_regular(entry / "state.json", uid, 2 * 1024**2)
             value = json.loads(raw, object_pairs_hook=_unique_object)
-            record = value["record"]; request = record["request"]
+            record = value["record"]
+            request = record["request"]
             sha = request["runner_archive_sha256"]
             _need(mode == 0o600 and value["protocol"] == "sovagrid-web-restore-v1" and
                   value["operation_id"] == entry.name == record["operation_id"] == request["operation_id"] and
@@ -385,7 +386,8 @@ def ensure_managed_bundle(*, source_root: Path = SOURCE_ROOT, output_path: Path 
                 os.fchmod(descriptor, 0o600)
                 with os.fdopen(descriptor, "wb") as stream:
                     _build(stream, source, raw, hashes, expected_uid)
-                    stream.flush(); os.fsync(stream.fileno())
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 temporary_path = Path(temporary)
                 info = temporary_path.lstat()
                 _need(info.st_size <= _MAX_ARCHIVE, "BUNDLE_TOO_LARGE")

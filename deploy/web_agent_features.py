@@ -10,6 +10,8 @@ SSH credentials and borrowed browser sessions are never persisted.
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import hashlib
 import json
 from pathlib import Path
@@ -21,9 +23,18 @@ from sovagrid_connect.agent_rpc import RPCError
 from sovagrid_connect.enrollment_api import EnrollmentAPIError
 from sovagrid_connect.enrollment_protocol import ProtocolError, validate_features
 from sovagrid_connect.remote_feature_api import RemoteFeatureAPI
-from web_agent_local_rpc import LocalHubFacade
-from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
-from web_vpn_source import VpnSourceJobs, VpnSourceError
+if TYPE_CHECKING:
+    from deploy.web_agent_local_rpc import LocalHubFacade
+else:
+    from web_agent_local_rpc import LocalHubFacade
+if TYPE_CHECKING:
+    from deploy.web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+else:
+    from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+if TYPE_CHECKING:
+    from deploy.web_vpn_source import VpnSourceJobs, VpnSourceError
+else:
+    from web_vpn_source import VpnSourceJobs, VpnSourceError
 
 
 SHA = re.compile(r"[0-9a-f]{64}\Z")

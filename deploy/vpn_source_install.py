@@ -225,7 +225,8 @@ class Installer:
                                 "source_files", "package_files", "garbage_stage"}, "STATE_CONFLICT")
             need(type(value["source_manifest_sha256"]) is str and
                  SHA.fullmatch(value["source_manifest_sha256"]), "STATE_CONFLICT")
-            valid_hashes(value["source_files"]); valid_hashes(value["package_files"])
+            valid_hashes(value["source_files"])
+            valid_hashes(value["package_files"])
             need(value["garbage_stage"] is None or
                  type(value["garbage_stage"]) is str and STAGE.fullmatch(value["garbage_stage"]),
                  "STATE_CONFLICT")
@@ -234,7 +235,8 @@ class Installer:
                                 "package_files", "previous", "stage"}, "STATE_CONFLICT")
             need(type(value["source_manifest_sha256"]) is str and
                  SHA.fullmatch(value["source_manifest_sha256"]), "STATE_CONFLICT")
-            valid_hashes(value["source_files"]); valid_hashes(value["package_files"])
+            valid_hashes(value["source_files"])
+            valid_hashes(value["package_files"])
             need(type(value["stage"]) is str and STAGE.fullmatch(value["stage"]), "STATE_CONFLICT")
             if value["previous"] is not None:
                 need(type(value["previous"]) is dict and value["previous"].get("phase") == "active",
@@ -323,7 +325,8 @@ class Installer:
         need(state is None or state["phase"] == "active", "RECOVERY_REQUIRED")
         installed_sha = self._active_files(state)
         source_files, package_files = self._hashmap(source), self._hashmap(package)
-        valid_hashes(source_files); valid_hashes(package_files)
+        valid_hashes(source_files)
+        valid_hashes(package_files)
         candidate_sha = digest(canonical({"source": source_files, "package": package_files}))
         change = "install" if state is None else "current" if installed_sha == candidate_sha else "update"
         snapshot = maintenance.inspect(state, source) if change == "update" else None

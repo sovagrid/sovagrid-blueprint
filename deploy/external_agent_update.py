@@ -16,6 +16,7 @@ import contextlib
 import copy
 import errno
 import fcntl
+from functools import partial
 import grp
 import hashlib
 import http.client
@@ -33,6 +34,7 @@ import stat
 import struct
 import subprocess
 import sys
+from collections.abc import Callable
 import tempfile
 import threading
 import time
@@ -2531,18 +2533,19 @@ def _safe_exception_marker(exc: Exception) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    action: Callable[[], object]
     if args == ["status"]:
-        action = lambda: status()
+        action = status
     elif len(args) == 2 and args[0] == "reconcile":
-        action = lambda: reconcile(args[1])
+        action = partial(reconcile, args[1])
     elif args == ["recover"]:
-        action = lambda: recover_pending()
+        action = recover_pending
     elif args == ["trial-start-guard"]:
-        action = lambda: trial_start_guard()
+        action = trial_start_guard
     elif len(args) == 3 and args[0] in ("preview", "preflight"):
-        action = lambda: (preview if args[0] == "preview" else preflight)(args[1], args[2])
+        action = partial(preview if args[0] == "preview" else preflight, args[1], args[2])
     elif len(args) == 5 and args[0] == "apply":
-        action = lambda: apply(args[1], args[2], args[3], args[4])
+        action = partial(apply, args[1], args[2], args[3], args[4])
     else:
         print("usage: external_agent_update.py status | reconcile REQUEST_UUID | {preview|preflight} ARCHIVE_SHA256 CURRENT_MANIFEST_SHA256 | apply ARCHIVE_SHA256 CURRENT_MANIFEST_SHA256 EXTERNAL_MANIFEST_SHA256 REVIEW_SHA256 | recover | trial-start-guard", file=sys.stderr)
         return 2

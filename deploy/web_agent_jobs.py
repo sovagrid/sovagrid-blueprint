@@ -22,6 +22,8 @@ by request ID until retired.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import base64
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -38,7 +40,10 @@ import time
 import uuid
 from typing import Callable
 
-from web_agent_target_ssh import HostKeyChanged
+if TYPE_CHECKING:
+    from deploy.web_agent_target_ssh import HostKeyChanged
+else:
+    from web_agent_target_ssh import HostKeyChanged
 
 
 _SHA = re.compile(r"[0-9a-f]{64}\Z")

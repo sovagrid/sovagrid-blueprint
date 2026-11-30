@@ -9,10 +9,11 @@ temporary pinned transport; journals contain public pins and operation state.
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,6 @@ import re
 import secrets
 import stat
 import subprocess
-import sys
 import threading
 import time
 
@@ -45,7 +45,7 @@ class RestoreError(RuntimeError):
         super().__init__(code)
 
 
-def need(value, code="INVALID_INPUT"):
+def need(value: object, code: str = 'INVALID_INPUT') -> None:
     if not value:
         raise RestoreError(code)
 
@@ -175,7 +175,9 @@ class PrivateStore:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, "wb") as out:
-                out.write(raw); out.flush(); os.fsync(out.fileno())
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
             target = folder / name
             if os.path.lexists(target):
                 self.file(target)
@@ -349,7 +351,9 @@ class BrowserImports:
                 view = memoryview(raw[len(prefix):])
                 os.lseek(fd, offset + len(prefix), os.SEEK_SET)
                 while view:
-                    count = os.write(fd, view); need(count > 0, "SOURCE_CHANGED"); view = view[count:]
+                    count = os.write(fd, view)
+                    need(count > 0, "SOURCE_CHANGED")
+                    view = view[count:]
                 os.fsync(fd)
                 if offset + length == meta["bytes"]:
                     os.lseek(fd, 0, os.SEEK_SET)
@@ -358,7 +362,8 @@ class BrowserImports:
                         hasher.update(block)
                     need(hasher.hexdigest() == meta["sha256"], "SOURCE_CHANGED")
                 file["received"] = offset + length
-                state["chunks"].append(chunk); state["pending"] = None
+                state["chunks"].append(chunk)
+                state["pending"] = None
                 self.store.write(folder, state)
                 return self.status_value(state)
             finally:
@@ -448,7 +453,10 @@ class WebRestoreJobs:
         self.admission = threading.Lock()
         self.source_resolver = source_resolver or self._backup_source
         if transport_factory is None:
-            from web_agent_target_ssh import PinnedTargetSSH
+            if TYPE_CHECKING:
+                from deploy.web_agent_target_ssh import PinnedTargetSSH
+            else:
+                from web_agent_target_ssh import PinnedTargetSSH
             transport_factory = PinnedTargetSSH
         self.transport_factory = transport_factory
         self.workers = {}
@@ -678,7 +686,8 @@ class WebRestoreJobs:
                     need(isinstance(terminal_sha256, str) and SHA.fullmatch(terminal_sha256) and
                          state["target"] is not None and state["target"].get("retry_available") is True and
                          state["target"].get("terminal_sha256") == terminal_sha256, "STALE_REVISION")
-                state["control"] = requested; state["phase"] = "uncertain"
+                state["control"] = requested
+                state["phase"] = "uncertain"
                 self.store.write(folder, state)
         authorize()
         controller = None

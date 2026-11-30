@@ -19,10 +19,37 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import string
 import sys
 import uuid
+from typing import TYPE_CHECKING, Any, TypedDict, cast
+
+if TYPE_CHECKING:
+    from deploy.public_web import CommandRunner, PublicWeb
+
+
+class LocalConfig(TypedDict):
+    panel_path: str
+    root_behavior: str
+
+
+class LocalState(TypedDict):
+    protocol: int
+    generation: str
+    config: LocalConfig
+    sha256: dict[str, str]
+
+
+class LocalResponse(TypedDict, total=False):
+    protocol: int
+    ok: bool
+    enabled: bool
+    changed: bool
+    config: LocalConfig | None
+    expected_state_sha256: str | None
+    source_manifest_sha256: str
+    url: str
+    certificate_verified: bool
 
 
 # This helper imports its peer from the pinned source tree. A generated .pyc
@@ -101,25 +128,25 @@ sys.exit(1)
 
 
 class LocalWebError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(ERRORS[code])
 
 
-def require(condition, code="STATE_UNTRUSTED"):
+def require(condition: object, code: str = "STATE_UNTRUSTED") -> None:
     if not condition:
         raise LocalWebError(code)
 
 
-def encode(value):
+def encode(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
 
 
-def digest(raw):
+def digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def unique(pairs):
+def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         require(key not in value, "INVALID_REQUEST")
@@ -127,18 +154,18 @@ def unique(pairs):
     return value
 
 
-def decode(raw, limit=4096):
+def decode(raw: bytes, limit: int = 4096) -> dict[str, Any]:
     require(isinstance(raw, bytes) and len(raw) <= limit, "INVALID_REQUEST")
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
                            parse_constant=lambda _item: require(False, "INVALID_REQUEST"))
         require(isinstance(value, dict), "INVALID_REQUEST")
-        return value
+        return cast(dict[str, Any], value)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise LocalWebError("INVALID_REQUEST") from error
 
 
-def validate_config(value):
+def validate_config(value: Any) -> LocalConfig:
     require(isinstance(value, dict) and set(value) == {"panel_path", "root_behavior"}, "INVALID_REQUEST")
     path, behavior = value["panel_path"], value["root_behavior"]
     require(isinstance(path, str) and len(path) <= 96 and PANEL_PATH.fullmatch(path) is not None and
@@ -147,12 +174,12 @@ def validate_config(value):
     return {"panel_path": path, "root_behavior": behavior}
 
 
-def validate_expected(value):
+def validate_expected(value: object) -> str | None:
     require(value is None or isinstance(value, str) and HASH.fullmatch(value), "INVALID_REQUEST")
-    return value
+    return cast(str | None, value)
 
 
-def render(config, generation, template):
+def render(config: LocalConfig, generation: str, template: str) -> dict[str, bytes]:
     config = validate_config(config)
     path, behavior = config["panel_path"], config["root_behavior"]
     prefix = path[:-1]
@@ -173,13 +200,13 @@ def render(config, generation, template):
 
 
 class LocalWeb:
-    def __init__(self, root="/", *, uid=0, runner=None):
-        self.shared = public.PublicWeb(root, uid=uid, runner=runner)
+    def __init__(self, root: str | os.PathLike[str] = "/", *, uid: int = 0, runner: CommandRunner | None = None) -> None:
+        self.shared: PublicWeb = public.PublicWeb(root, uid=uid, runner=runner)
 
-    def path(self, absolute):
+    def path(self, absolute: str) -> Path:
         return self.shared.path(absolute)
 
-    def source(self):
+    def source(self) -> str:
         try:
             source_sha = self.shared.source()
             self.shared.check(SOURCE + "/sovagrid-blueprint/deploy/local_web.py")
@@ -192,20 +219,20 @@ class LocalWeb:
         except (OSError, ValueError, public.PublicWebError) as error:
             raise LocalWebError("SOURCE_UNTRUSTED") from error
 
-    def public_inactive(self):
+    def public_inactive(self) -> None:
         try:
             state, _sha = self.shared.state()
         except (OSError, ValueError, public.PublicWebError) as error:
             raise LocalWebError("STATE_UNTRUSTED") from error
         require(state is None, "PUBLIC_ACTIVE")
 
-    def local_health(self):
+    def local_health(self) -> None:
         try:
             self.shared.local_health()
         except public.PublicWebError as error:
             raise LocalWebError("LOCAL_UNHEALTHY") from error
 
-    def state(self):
+    def state(self) -> tuple[LocalState | None, str | None]:
         try:
             if not os.path.lexists(self.path(LOCAL)):
                 return None, None
@@ -226,30 +253,30 @@ class LocalWeb:
             for name, expected in value["sha256"].items():
                 require(isinstance(expected, str) and HASH.fullmatch(expected) and
                         digest(self.shared.check(generation + "/" + name, limit=32768)) == expected)
-            return value, digest(raw)
+            return cast(LocalState, value), digest(raw)
         except (OSError, ValueError, TypeError, KeyError, public.PublicWebError) as error:
             raise LocalWebError("STATE_UNTRUSTED") from error
 
-    def overlay(self, state=None):
+    def overlay(self, state: LocalState | None = None) -> str | None:
         if state is None:
             state, _sha = self.state()
         return LOCAL + "/generations/" + state["generation"] + "/compose.yaml" if state else None
 
-    def compose(self, state):
+    def compose(self, state: LocalState | None) -> list[str]:
         args = self.shared.compose(None)
         if state is not None:
-            args += ["-f", str(self.path(self.overlay(state)))]
+            args += ["-f", str(self.path(cast(str, self.overlay(state))))]
         return args
 
-    def templates(self):
+    def templates(self) -> str:
         return self.shared.check(SOURCE + "/sovagrid-blueprint/deploy/compose.local-web.template").decode()
 
-    def generation_matches_templates(self, state):
+    def generation_matches_templates(self, state: LocalState) -> bool:
         generation = LOCAL + "/generations/" + state["generation"]
         expected = render(state["config"], generation, self.templates())
         return {name: digest(raw) for name, raw in expected.items()} == state["sha256"]
 
-    def preview(self, config):
+    def preview(self, config: Any) -> LocalResponse:
         config = validate_config(config)
         source_sha = self.source()
         self.public_inactive()
@@ -263,7 +290,7 @@ class LocalWeb:
                 "expected_state_sha256": state_sha, "source_manifest_sha256": source_sha,
                 "changed": changed, "url": "http://127.0.0.1:8766", "certificate_verified": False}
 
-    def create_generation(self, config):
+    def create_generation(self, config: LocalConfig) -> LocalState:
         if not os.path.lexists(self.path(LOCAL)):
             temporary = "/etc/sovagrid/.local-web-init-" + uuid.uuid4().hex
             self.shared.mkdir(temporary)
@@ -282,7 +309,7 @@ class LocalWeb:
         return {"protocol": 1, "generation": generation, "config": config,
                 "sha256": {name: digest(raw) for name, raw in files.items()}}
 
-    def validate_compose(self, state):
+    def validate_compose(self, state: LocalState) -> None:
         self.shared.run(self.compose(state) + ["config", "--quiet"])
         image = self.shared.run(["docker", "image", "inspect", "--format", "{{.Id}}",
                                  "sovagrid-web:local"], timeout=10).decode().strip()
@@ -300,10 +327,10 @@ class LocalWeb:
                                                                 "/caddy")) + ",dst=/etc/caddy/local,readonly",
                          image, "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"])
 
-    def start(self, state):
+    def start(self, state: LocalState | None) -> None:
         self.shared.run(self.compose(state) + ["up", "-d", "--no-deps", "web"], timeout=90)
 
-    def runtime_matches(self, state):
+    def runtime_matches(self, state: LocalState | None) -> bool:
         ids = self.shared.run(["docker", "ps", "--filter", "label=com.docker.compose.project=sovagrid",
                                "--filter", "label=com.docker.compose.service=web", "--format", "{{.ID}}"],
                               timeout=10).decode().splitlines()
@@ -328,14 +355,14 @@ class LocalWeb:
         private_ip = any(item.get("IPAddress") == "172.30.253.10" for item in network.values())
         return mounted and actual == expected and private_ip
 
-    def panel_health(self, config):
+    def panel_health(self, config: LocalConfig) -> None:
         try:
             self.shared.run([sys.executable, "-I", "-c", PANEL_HEALTH,
                              config["panel_path"], config["root_behavior"]], timeout=45)
         except (OSError, ValueError, public.PublicWebError) as error:
             raise LocalWebError("LOCAL_UNHEALTHY") from error
 
-    def restore(self, previous):
+    def restore(self, previous: LocalState | None) -> None:
         if previous is not None:
             self.shared.atomic(LOCAL + "/state.json", encode(previous))
         self.start(previous)
@@ -346,26 +373,26 @@ class LocalWeb:
         else:
             self.remove_state()
 
-    def remove_state(self):
+    def remove_state(self) -> None:
         with contextlib.suppress(FileNotFoundError):
             self.path(LOCAL + "/state.json").unlink()
         if self.path(LOCAL).is_dir():
             self.shared.sync_directory(self.path(LOCAL))
 
-    def apply(self, config, expected, expected_source, *, lock_held=False):
+    def apply(self, config: Any, expected: object, expected_source: object, *, lock_held: bool = False) -> LocalResponse:
         config, expected = validate_config(config), validate_expected(expected)
         require(isinstance(expected_source, str) and HASH.fullmatch(expected_source), "INVALID_REQUEST")
         with contextlib.nullcontext() if lock_held else self.shared.lock():
-            return self._apply_locked(config, expected, expected_source)
+            return self._apply_locked(config, expected, cast(str, expected_source))
 
-    def _apply_locked(self, config, expected, expected_source):
+    def _apply_locked(self, config: LocalConfig, expected: str | None, expected_source: str) -> LocalResponse:
         preview = self.preview(config)
         require(preview["source_manifest_sha256"] == expected_source, "STATE_CHANGED")
         previous, current_sha = self.state()
         require(expected == current_sha, "STATE_CHANGED")
         if not preview["changed"]:
             if not self.runtime_matches(previous):
-                self.validate_compose(previous)
+                self.validate_compose(cast(LocalState, previous))
                 self.start(previous)
                 require(self.runtime_matches(previous), "COMMAND_FAILED")
             self.local_health()
@@ -393,14 +420,15 @@ class LocalWeb:
         return {**preview, "expected_state_sha256": current_sha,
                 "enabled": True, "changed": True}
 
-    def refresh(self, *, lock_held=False):
+    def refresh(self, *, lock_held: bool = False) -> LocalResponse:
         with contextlib.nullcontext() if lock_held else self.shared.lock():
             source_sha = self.source()
             current, state_sha = self.state()
             require(current is not None, "STATE_CHANGED")
+            current = cast(LocalState, current)
             return self._apply_locked(current["config"], state_sha, source_sha)
 
-    def disable(self, expected):
+    def disable(self, expected: object) -> LocalResponse:
         expected = validate_expected(expected)
         with self.shared.lock():
             self.source()
@@ -427,7 +455,7 @@ class LocalWeb:
                     "changed": True, "expected_state_sha256": None}
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     try:
         require(os.geteuid() == 0, "ROOT_REQUIRED")

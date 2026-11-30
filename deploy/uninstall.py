@@ -4,6 +4,8 @@
 """Select the appropriate uninstaller for the managed layout on this host."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import argparse
 import json
 import os
@@ -12,8 +14,14 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from uninstall_agent import AgentRemoval, MAX_STATE, Refused, STATE, read_json
-import uninstall_hub as hub
+if TYPE_CHECKING:
+    from deploy.uninstall_agent import AgentRemoval, MAX_STATE, Refused, STATE, read_json
+else:
+    from uninstall_agent import AgentRemoval, MAX_STATE, Refused, STATE, read_json
+if TYPE_CHECKING:
+    from deploy import uninstall_hub as hub
+else:
+    import uninstall_hub as hub
 
 _HUB_MARKER = '/var/lib/sovagrid/.managed-by-run-sh'
 _HUB_PATHS = (

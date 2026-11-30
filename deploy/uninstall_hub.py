@@ -4,6 +4,8 @@
 """Review and remove a managed Hub installation and its enrolled Agents."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import argparse
 import ast
 import base64
@@ -21,13 +23,34 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import remote_agent as enrollment
-import remote_update_worker as installed
-import managed_monitoring as monitoring
-import uninstall_agent as agent_uninstall
-import uninstall_hub_only as hub_only
-import uninstall_recovery as recovery
-from web_agent_jobs import _vendor
+if TYPE_CHECKING:
+    from deploy import remote_agent as enrollment
+else:
+    import remote_agent as enrollment
+if TYPE_CHECKING:
+    from deploy import remote_update_worker as installed
+else:
+    import remote_update_worker as installed
+if TYPE_CHECKING:
+    from deploy import managed_monitoring as monitoring
+else:
+    import managed_monitoring as monitoring
+if TYPE_CHECKING:
+    from deploy import uninstall_agent as agent_uninstall
+else:
+    import uninstall_agent as agent_uninstall
+if TYPE_CHECKING:
+    from deploy import uninstall_hub_only as hub_only
+else:
+    import uninstall_hub_only as hub_only
+if TYPE_CHECKING:
+    from deploy import uninstall_recovery as recovery
+else:
+    import uninstall_recovery as recovery
+if TYPE_CHECKING:
+    from deploy.web_agent_jobs import _vendor
+else:
+    from web_agent_jobs import _vendor
 
 SOURCE = Path('/opt/sovagrid-src')
 DATA = Path('/var/lib/sovagrid')

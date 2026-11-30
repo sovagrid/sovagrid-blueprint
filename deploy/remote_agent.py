@@ -23,7 +23,6 @@ import pwd
 import re
 import secrets
 import shlex
-import shutil
 import signal
 import socket
 import ssl
@@ -68,7 +67,7 @@ class Refuse(Exception):
         super().__init__(code)
 
 
-def require(condition, code="INVALID_REQUEST"):
+def require(condition: object, code: str = 'INVALID_REQUEST') -> None:
     if not condition:
         raise Refuse(code)
 
@@ -316,7 +315,9 @@ class Files:
             if gid is not None:
                 os.fchown(fd, self.owner, gid)
             with os.fdopen(fd, "wb") as stream:
-                stream.write(data); stream.flush(); os.fsync(stream.fileno())
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(temporary, self.path(absolute))
             directory = os.open(self.path(parent), os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -397,7 +398,8 @@ class Commands:
         try:
             if input_data is not None:
                 require(isinstance(input_data, bytes) and len(input_data) <= 4096, "INTERNAL_ERROR")
-                proc.stdin.write(input_data); proc.stdin.close()
+                proc.stdin.write(input_data)
+                proc.stdin.close()
             if not capture:
                 try:
                     code = proc.wait(timeout=max(0.01, deadline - time.monotonic()))
@@ -589,7 +591,8 @@ class Enrollment:
         for name in ('/usr/lib/os-release', '/etc/os-release'):
             try:
                 raw = self.files.read(name, limit=8192, missing=True)
-                if raw is None: continue
+                if raw is None:
+                    continue
                 raw = raw.decode('utf-8')
             except (Refuse, OSError, UnicodeError):
                 continue
@@ -599,9 +602,11 @@ class Enrollment:
                     values[key] = value.strip('"\'')
             break
         distribution = values.get('ID', 'linux')
-        if re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', distribution) is None: distribution = 'linux'
+        if re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', distribution) is None:
+            distribution = 'linux'
         version = values.get('VERSION_ID', 'rolling' if distribution == 'arch' else 'unknown')
-        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}', version) is None: version = 'unknown'
+        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}', version) is None:
+            version = 'unknown'
         identity = ({'ubuntu_version': version} if distribution == 'ubuntu' else
                     {'distribution': distribution, 'version': version})
         return {**identity, 'python_version': platform.python_version(),

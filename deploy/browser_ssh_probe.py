@@ -10,6 +10,7 @@ import binascii
 import hashlib
 import json
 import re
+import ssl
 import time
 import urllib.request
 
@@ -23,11 +24,11 @@ FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
 
 
-def direct_opener(context=None):
+def direct_opener(context: ssl.SSLContext | None = None) -> urllib.request.OpenerDirector:
     """Keep installer health requests on their explicitly selected local endpoints."""
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
                                      urllib.request.HTTPSHandler(context=context))

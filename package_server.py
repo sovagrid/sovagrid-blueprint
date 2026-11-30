@@ -19,6 +19,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+from typing import TypedDict
 
 from deploy.web_assets import ENTRYPOINTS, WebAssetsError, asset_files
 
@@ -30,6 +31,17 @@ COMPONENTS = (
     "sovagrid-agent",
     "sovagrid-vpn",
 )
+
+
+class ComponentManifest(TypedDict):
+    commit: str
+    file_count: int
+
+
+class BundleManifest(TypedDict):
+    format: int
+    components: dict[str, ComponentManifest]
+    sha256: dict[str, str]
 
 
 def valid_manifest_source_name(name: str) -> bool:
@@ -93,7 +105,7 @@ def web_compatibility_files(repo: Path, entries: list[tuple[Path, int]]) -> list
 
 def package(destination: Path) -> None:
     root = Path(__file__).resolve().parent.parent
-    manifest: dict[str, object] = {"format": 1, "components": {}}
+    manifest: BundleManifest = {"format": 1, "components": {}, "sha256": {}}
     files: list[tuple[Path, str, int]] = []
 
     for name in COMPONENTS:

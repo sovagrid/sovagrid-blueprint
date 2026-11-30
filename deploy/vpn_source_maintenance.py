@@ -146,7 +146,8 @@ class Maintenance:
                             self.need((after.st_dev, after.st_ino, after.st_mtime_ns) ==
                                       (info.st_dev, info.st_ino, info.st_mtime_ns))
                             result[full] = {"symlink_sha256": sha(target), "uid": info.st_uid, "gid": info.st_gid}
-                            if name in directories: directories.remove(name)
+                            if name in directories:
+                                directories.remove(name)
                         elif stat.S_ISDIR(info.st_mode):
                             self.i._inspect(full, directory=True)
                         else:

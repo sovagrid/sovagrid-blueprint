@@ -63,7 +63,7 @@ except BaseException:
 """
 
 
-def inspect_database(database: Path, *, uid: int, gid: int):
+def inspect_database(database: Path, *, uid: int, gid: int) -> frozenset[str]:
     """Inspect an existing managed Hub, including committed WAL records."""
     directory = os.open(database.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -89,13 +89,13 @@ def inspect_database(database: Path, *, uid: int, gid: int):
         os.close(directory)
 
 
-def parse_features(value):
+def parse_features(value: object) -> frozenset[str]:
     if not isinstance(value, list) or value not in ([], [TERMINAL]):
         raise ValueError("Unrecognized managed Hub security state")
     return frozenset(value)
 
 
-def bundle_supports(source: Path):
+def bundle_supports(source: Path) -> frozenset[str]:
     """Check the capability on a source tree already verified by the caller."""
     checks = (
         ("sovagrid-blueprint/run.sh", b"# SOVAGRID_INDEPENDENT_TERMINAL_V1\n"),
@@ -116,7 +116,7 @@ def bundle_supports(source: Path):
     return frozenset((TERMINAL,))
 
 
-def terminal_build_stamp(source: Path, manifest: str, *, guarded_supervisor: bool):
+def terminal_build_stamp(source: Path, manifest: str, *, guarded_supervisor: bool) -> str:
     """The installer calls this after its manifest validation under the installation lock."""
     if (source != Path("/opt/sovagrid-src") or not guarded_supervisor
             or re.fullmatch(r"[0-9a-f]{64}", manifest) is None):

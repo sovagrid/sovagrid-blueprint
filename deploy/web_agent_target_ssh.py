@@ -21,7 +21,6 @@ from pathlib import Path
 import re
 import selectors
 import shlex
-import shutil
 import signal
 import socket
 import stat

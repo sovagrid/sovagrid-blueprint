@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -28,6 +27,67 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator, Mapping
+from http.client import HTTPMessage, HTTPResponse
+from typing import IO, TypedDict, cast
+
+
+class Subscription(TypedDict):
+    format: int
+    channel: str
+    enabled: bool
+    key_id: str
+    layout: str
+
+
+class FeedLedger(TypedDict):
+    format: int
+    highest_sequence: int
+    highest_version: str
+    highest_issued_at: int
+    last_seen_at: int
+
+
+class FeedRelease(TypedDict):
+    sequence: int
+    version: str
+    from_manifest_sha256: str
+    to_manifest_sha256: str
+    archive_sha256: str
+    archive_size: int
+
+
+class SignedManifest(TypedDict):
+    format: int
+    channel: str
+    key_id: str
+    issued_at: int
+    expires_at: int
+    releases: list[FeedRelease]
+
+
+class LayoutObservation(TypedDict):
+    layout: str
+    footprints: dict[str, dict[str, int] | str | None]
+    restore_pending: bool
+
+
+class FeedStatusFields(TypedDict):
+    format: int
+    channel: str
+    enabled: bool
+    key_id: str | None
+    available_keys: dict[str, str]
+    timer_installed: bool
+    timer_enabled: bool
+    timer_active: bool
+    manual_candidate_active: bool
+    installed_manifest_sha256: str | None
+    ledger: FeedLedger
+
+
+class FeedStatus(FeedStatusFields, total=False):
+    state_revision: str
 
 
 CONFIG = Path("/etc/sovagrid/release-feed.json")
@@ -141,7 +201,7 @@ def _private_file(path: Path, *, optional: bool = False, limit: int = MAX_FEED) 
         return stream.read(limit + 1)
 
 
-def _object(pairs: list[tuple[str, object]]) -> dict:
+def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value: dict[str, object] = {}
     for key, item in pairs:
         if key in value:
@@ -157,7 +217,7 @@ def _json(raw: bytes) -> object:
         raise Refused("INVALID_JSON") from exc
 
 
-def _atomic_private(path: Path, value: dict) -> None:
+def _atomic_private(path: Path, value: Mapping[str, object]) -> None:
     payload = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
     if len(payload) > 4096:
         raise Refused("INVALID_STATE")
@@ -186,7 +246,7 @@ def _fsync_dir(path: Path) -> None:
 
 
 @contextlib.contextmanager
-def exclusive():
+def exclusive() -> Iterator[None]:
     require_root()
     _directory(LOCK.parent)
     try:
@@ -202,7 +262,7 @@ def exclusive():
         yield
 
 
-def configuration(raw: bytes | None = None, *, require_trust: bool = True) -> dict:
+def configuration(raw: bytes | None = None, *, require_trust: bool = True) -> Subscription:
     if raw is None:
         raw = _private_file(CONFIG, limit=4096)
     value = _json(raw or b"")
@@ -222,15 +282,15 @@ def configuration(raw: bytes | None = None, *, require_trust: bool = True) -> di
         key = TRUST_ANCHORS[value["key_id"]]
         if not isinstance(key, bytes) or len(key) != 32:
             raise Refused("UNCONFIGURED_TRUST")
-    return value
+    return cast(Subscription, value)
 
 
-def empty_state() -> dict:
+def empty_state() -> FeedLedger:
     return {"format": 1, "highest_sequence": 0, "highest_version": "0.0.0",
             "highest_issued_at": 0, "last_seen_at": 0}
 
 
-def _parse_state(raw: bytes | None) -> dict:
+def _parse_state(raw: bytes | None) -> FeedLedger:
     if raw is None:
         return empty_state()
     value = _json(raw)
@@ -245,10 +305,10 @@ def _parse_state(raw: bytes | None) -> dict:
             type(value["last_seen_at"]) is not int or value["last_seen_at"] < 0):
         raise Refused("INVALID_STATE")
     version(value["highest_version"])
-    return value
+    return cast(FeedLedger, value)
 
 
-def state() -> dict:
+def state() -> FeedLedger:
     return _parse_state(_private_file(STATE, optional=True, limit=4096))
 
 
@@ -258,7 +318,8 @@ def version(value: object) -> tuple[int, int, int]:
     match = VERSION.fullmatch(value)
     if match is None:
         raise Refused("INVALID_VERSION")
-    return tuple(int(part) for part in match.groups())
+    major, minor, patch = (int(part) for part in match.groups())
+    return major, minor, patch
 
 
 def verify_signature(raw: bytes, signature: bytes, key: bytes) -> None:
@@ -286,8 +347,8 @@ def verify_signature(raw: bytes, signature: bytes, key: bytes) -> None:
             raise Refused("INVALID_SIGNATURE")
 
 
-def validate_manifest(raw: bytes, signature: bytes, key_id: str, ledger: dict,
-                      now: int | None = None) -> dict:
+def validate_manifest(raw: bytes, signature: bytes, key_id: str, ledger: FeedLedger,
+                      now: int | None = None) -> SignedManifest:
     if len(raw) > MAX_FEED or not raw:
         raise Refused("INVALID_MANIFEST")
     if key_id not in TRUST_ANCHORS:
@@ -329,10 +390,10 @@ def validate_manifest(raw: bytes, signature: bytes, key_id: str, ledger: dict,
         seen_sources.add(current)
         previous_sequence, previous_version = item["sequence"], release_version
         previous_target = target
-    return value
+    return cast(SignedManifest, value)
 
 
-def select_release(manifest: dict, current_manifest: str, ledger: dict) -> dict | None:
+def select_release(manifest: SignedManifest, current_manifest: str, ledger: FeedLedger) -> FeedRelease | None:
     sha(current_manifest)
     for item in manifest["releases"]:
         if item["from_manifest_sha256"] == current_manifest:
@@ -365,16 +426,16 @@ def _validate_url(url: str, hosts: frozenset[str], *, allow_cdn_query: bool = Fa
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = 3
 
-    def __init__(self, hosts: frozenset[str]):
+    def __init__(self, hosts: frozenset[str]) -> None:
         self.hosts = hosts
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str) -> urllib.request.Request | None:
         _validate_url(newurl, self.hosts, allow_cdn_query=self.hosts == ARCHIVE_HOSTS)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 @contextlib.contextmanager
-def _open(url: str, hosts: frozenset[str]):
+def _open(url: str, hosts: frozenset[str]) -> Iterator[HTTPResponse]:
     _validate_url(url, hosts)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
@@ -408,7 +469,7 @@ def archive_url(release_version: str) -> str:
     return RELEASE_BASE + "server-v" + release_version + "/" + ARCHIVE_NAME
 
 
-def download_archive(release: dict, destination: Path) -> None:
+def download_archive(release: FeedRelease, destination: Path) -> None:
     expected = release["archive_size"]
     digest = hashlib.sha256()
     total = 0
@@ -497,14 +558,14 @@ def unpack_archive(archive: Path, source: Path, target_manifest_sha256: str) -> 
         raise Refused("UNSAFE_ARCHIVE") from exc
 
 
-def _layout_observation() -> dict:
+def _layout_observation() -> LayoutObservation:
     """Bound layout identity into CAS without changing the closed status wire format.
 
     A promotion footprint is never treated as a full server. The existing
     Hub-only worker independently verifies activation, source, local identity,
     external Agent and transports before any network fetch or candidate use.
     """
-    records = {}
+    records: dict[str, dict[str, int] | str | None] = {}
     present = False
     unsafe = False
     for path in (PROMOTION_STATE_DIR, *HUB_ONLY_ARTIFACTS, HUB_ONLY_MANUAL_POLICY):
@@ -550,7 +611,7 @@ def _require_layout(expected: str | None = None) -> str:
 
 
 @contextlib.contextmanager
-def layout_guard(expected: str, *, candidate: bool = False):
+def layout_guard(expected: str, *, candidate: bool = False) -> Iterator[None]:
     """Never acquire a policy lock here; callers arm only after releasing this.
 
     One-candidate timers enter this after their policy lock, yielding the common
@@ -607,7 +668,7 @@ def _worker(*args: str, layout: str = "full") -> subprocess.CompletedProcess[str
         raise Refused("WORKER_UNAVAILABLE") from exc
 
 
-def _layout_worker(layout: str, *args: str):
+def _layout_worker(layout: str, *args: str) -> subprocess.CompletedProcess[str]:
     # Preserve the original full-worker call shape for installed integrations.
     return _worker(*args) if layout == "full" else _worker(*args, layout=layout)
 
@@ -630,13 +691,13 @@ def existing_policy() -> bool:
                for policy in (MANUAL_POLICY, HUB_ONLY_MANUAL_POLICY))
 
 
-def stage_candidate(release: dict, current: str, *, layout: str | None = None) -> None:
+def stage_candidate(release: FeedRelease, current: str, *, layout: str | None = None) -> None:
     selected = _require_layout(layout)
     with layout_guard(selected, candidate=True):
         _stage_candidate(release, current, selected)
 
 
-def _stage_candidate(release: dict, current: str, layout: str) -> None:
+def _stage_candidate(release: FeedRelease, current: str, layout: str) -> None:
     _directory(CANDIDATES, exact_mode=0o700)
     success = "SG_HUB_ONLY_CANDIDATE:OK" if layout == "hub_only" else "SG_UPDATE_PREFLIGHT:OK"
     if existing_policy():
@@ -676,7 +737,7 @@ def _stage_candidate(release: dict, current: str, layout: str) -> None:
         raise Refused("PREFLIGHT_FAILED")
 
 
-def arm_candidate(release: dict, current: str, *, layout: str | None = None) -> None:
+def arm_candidate(release: FeedRelease, current: str, *, layout: str | None = None) -> None:
     selected = _require_layout(layout)
     automatic = HUB_ONLY_AUTO_UPDATE if selected == "hub_only" else AUTO_UPDATE
     marker = "SG_HUB_ONLY_AUTO_UPDATE:ARMED" if selected == "hub_only" else "SG_AUTO_UPDATE:ARMED"
@@ -763,7 +824,7 @@ def _digest(raw: bytes | None) -> str | None:
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
 
-def _snapshot() -> dict:
+def _snapshot() -> FeedStatus:
     """Read-only optimistic preview; a mutation rechecks it under the root lock."""
     require_root()
     config_bytes = _private_file(CONFIG, optional=True, limit=4096)
@@ -789,7 +850,7 @@ def _snapshot() -> dict:
                for key_id, key in sorted(TRUST_ANCHORS.items()) if isinstance(key, bytes) and len(key) == 32}
     if layout["layout"] not in LAYOUTS or (config and config["layout"] != layout["layout"]):
         anchors = {}
-    report = {"format": 1, "channel": "stable", "enabled": config is not None,
+    report: FeedStatus = {"format": 1, "channel": "stable", "enabled": config is not None,
               "key_id": config["key_id"] if config else None,
               "available_keys": anchors, "timer_installed": timer_installed,
               "timer_enabled": timer_enabled, "timer_active": timer_active,

@@ -10,6 +10,8 @@ service independently checks the same live Hub session on every request.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from contextlib import contextmanager
 import fcntl
 import json
@@ -59,16 +61,46 @@ def _trusted_imports() -> None:
 
 
 _trusted_imports()
-from web_agent_local_rpc import LocalHubFacade, LocalHubRPC  # noqa: E402
-import web_agent_target_ssh  # noqa: E402
-from web_agent_target_ssh import PinnedTargetSSH, TargetSSHError, host_key_alias, reviewed_key_blob  # noqa: E402
-from web_agent_jobs import ControllerBinding, JobError, MAX_CHAIN_HOPS, MIN_CHAIN_HOPS, WebAgentJobs  # noqa: E402
-from web_vpn_source import VpnSourceError, VpnSourceJobs  # noqa: E402
-from web_wireguard_control import WireguardControlError, WireguardControlJobs  # noqa: E402
-from web_amnezia_provision import AmneziaProvisionError, AmneziaProvisionJobs  # noqa: E402
-from web_restore import WebRestoreJobs, RestoreError  # noqa: E402
-from web_agent_features import AgentFeatureJobs, AgentFeatureError  # noqa: E402
-import managed_monitoring  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_agent_local_rpc import LocalHubFacade, LocalHubRPC
+else:
+    from web_agent_local_rpc import LocalHubFacade, LocalHubRPC  # noqa: E402
+if TYPE_CHECKING:
+    from deploy import web_agent_target_ssh
+else:
+    import web_agent_target_ssh  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_agent_target_ssh import PinnedTargetSSH, TargetSSHError, host_key_alias, reviewed_key_blob
+else:
+    from web_agent_target_ssh import PinnedTargetSSH, TargetSSHError, host_key_alias, reviewed_key_blob  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_agent_jobs import ControllerBinding, JobError, MAX_CHAIN_HOPS, MIN_CHAIN_HOPS, WebAgentJobs
+else:
+    from web_agent_jobs import ControllerBinding, JobError, MAX_CHAIN_HOPS, MIN_CHAIN_HOPS, WebAgentJobs  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_vpn_source import VpnSourceError, VpnSourceJobs
+else:
+    from web_vpn_source import VpnSourceError, VpnSourceJobs  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_wireguard_control import WireguardControlError, WireguardControlJobs
+else:
+    from web_wireguard_control import WireguardControlError, WireguardControlJobs  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_amnezia_provision import AmneziaProvisionError, AmneziaProvisionJobs
+else:
+    from web_amnezia_provision import AmneziaProvisionError, AmneziaProvisionJobs  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_restore import WebRestoreJobs, RestoreError
+else:
+    from web_restore import WebRestoreJobs, RestoreError  # noqa: E402
+if TYPE_CHECKING:
+    from deploy.web_agent_features import AgentFeatureJobs, AgentFeatureError
+else:
+    from web_agent_features import AgentFeatureJobs, AgentFeatureError  # noqa: E402
+if TYPE_CHECKING:
+    from deploy import managed_monitoring
+else:
+    import managed_monitoring  # noqa: E402
 from sovagrid_connect.agent_enrollment import AgentEnrollment  # noqa: E402
 from sovagrid_connect.core import ConnectionOptions  # noqa: E402
 from sovagrid_connect.enrollment_api import EnrollmentAPI, EnrollmentAPIError  # noqa: E402
@@ -390,8 +422,10 @@ def _dispatch_authorized(jobs: WebAgentJobs, action: str, token: str, payload: o
             extras.add("source")
         elif operation in ("start", "recover", "retry"):
             extras |= {"expected_revision", "confirm"}
-            if operation == "start": extras.add("apply_review_sha256")
-            if operation == "retry": extras.add("terminal_sha256")
+            if operation == "start":
+                extras.add("apply_review_sha256")
+            if operation == "retry":
+                extras.add("terminal_sha256")
         try:
             credential = _vpn_route_credential(payload, _LOGIN | extras)
             try:
@@ -632,7 +666,10 @@ def serve(listener: socket.socket, jobs: WebAgentJobs,
 def main() -> int:
     if os.geteuid() != 0:
         raise RuntimeError("Web Agent service requires root")
-    from web_agent_bundle import ensure_managed_bundle
+    if TYPE_CHECKING:
+        from deploy.web_agent_bundle import ensure_managed_bundle
+    else:
+        from web_agent_bundle import ensure_managed_bundle
     bundle, digest = ensure_managed_bundle()
     jobs = WebAgentJobs(journal_root=Path("/var/lib/sovagrid/web-agent/jobs"),
                         bundle_path=bundle, bundle_sha256=digest,

@@ -10,13 +10,18 @@ this bridge.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import ipaddress
 import json
 import re
 
 from sovagrid_connect.agent_rpc import RPCError
 from sovagrid_connect.core import ConnectionOptions
-from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+if TYPE_CHECKING:
+    from deploy.web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
+else:
+    from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
 
 
 CLI = "/opt/sovagrid-src/sovagrid-vpn/deploy/sovagrid-amnezia-provision"

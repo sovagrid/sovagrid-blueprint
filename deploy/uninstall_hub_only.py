@@ -4,17 +4,27 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import stat
 
-import hub_only_update as updates
-import promote_agent_only as promotion
-import remote_update_worker as installed
+if TYPE_CHECKING:
+    from deploy import hub_only_update as updates
+else:
+    import hub_only_update as updates
+if TYPE_CHECKING:
+    from deploy import promote_agent_only as promotion
+else:
+    import promote_agent_only as promotion
+if TYPE_CHECKING:
+    from deploy import remote_update_worker as installed
+else:
+    import remote_update_worker as installed
 
 
 SYSTEMD = Path('/etc/systemd/system')

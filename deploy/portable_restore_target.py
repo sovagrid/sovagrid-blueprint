@@ -30,7 +30,7 @@ class Refused(RuntimeError):
     pass
 
 
-def _need(value, code):
+def _need(value: object, code: str) -> None:
     if not value:
         raise Refused(code)
 
@@ -271,10 +271,14 @@ def dispatch_frame(identity, frame):
     _need(isinstance(frame, dict) and isinstance(frame.get("action"), str) and
           frame["action"] in fields and set(frame) == fields[frame["action"]], "INVALID_TARGET_ACTION")
     action = frame["action"]
-    if action == "preview": return preview(identity)
-    if action == "operation-status": return status(identity)
-    if action == "start": return launch(identity, "apply", frame["apply_review_sha256"])
-    if action == "recover": return launch(identity, "recover")
+    if action == "preview":
+        return preview(identity)
+    if action == "operation-status":
+        return status(identity)
+    if action == "start":
+        return launch(identity, "apply", frame["apply_review_sha256"])
+    if action == "recover":
+        return launch(identity, "recover")
     return retry(identity, frame["terminal_sha256"])
 
 
