@@ -5,8 +5,10 @@
 Подключитесь к своему серверу с Ubuntu 22.04, 24.04 или 26.04 по SSH и выполните:
 
 ```sh
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/sovagrid/sovagrid-blueprint/main/bootstrap/run.sh | sudo bash'
+bash -o pipefail -c 'curl -fsSL https://github.com/sovagrid/sovagrid-blueprint/releases/latest/download/run.sh | sudo bash'
 ```
+
+Эта ссылка открывает установщик последнего стабильного релиза. Для воспроизводимой установки выберите `run.sh` в [конкретном выпуске](https://github.com/sovagrid/sovagrid-blueprint/releases).
 
 Скрипт спросит путь панели (по умолчанию `/sovagrid/monitoring/`) и публичный адрес. Если на активных интерфейсах найден единственный публичный IPv4, он появится в подсказке: Enter выберет его, а `-` оставит только SSH-доступ. При нескольких адресах или отсутствии подходящего адреса нужен ручной ввод. Корень сайта `/` по умолчанию не меняется. Затем он скачает ровно [проверенный стабильный серверный выпуск](https://github.com/sovagrid/sovagrid-blueprint/releases/latest), сверит SHA-256 архива и манифеста, поставит Docker/Compose и зависимости через включённый в выпуск `run.sh`, запустит Hub, Web и Agent, включит терминал, файловый раздел, инвентаризацию контейнеров и управление WireGuard. Если на сервере есть `ssh.service`, откроется чтение его последних записей журнала. Выпуск содержит только исходники; пароль создаётся уже на вашем сервере и показывается только в текущем терминале. Имя администратора — `admin`.
 
