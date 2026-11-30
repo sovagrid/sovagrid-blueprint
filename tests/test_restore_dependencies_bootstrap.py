@@ -119,6 +119,9 @@ class RestoreDependencyBootstrapTest(unittest.TestCase):
         self.assertEqual(tree_snapshot(self.root), before)
 
     def test_unsupported_ubuntu_release_stops_before_dependency_install(self) -> None:
+        release = self.root / "etc/os-release"
+        release.write_text("ID=ubuntu\nVERSION_ID=20.04\n", encoding="utf-8")
+        bootstrap = self.bootstrap.replace("/etc/os-release", shlex.quote(str(release)))
         marker = Path(self.temporary.name) / "apt-called"
         apt = self.bin / "apt-get"
         apt.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(str(marker))}\n", encoding="utf-8")
@@ -126,8 +129,7 @@ class RestoreDependencyBootstrapTest(unittest.TestCase):
         script = (
             "set -euo pipefail\n"
             "die() { printf '%s\\n' \"$*\" >&2; exit 1; }\n"
-            f"{self.bootstrap}\n"
-            "VERSION_ID=20.04\n"
+            f"{bootstrap}\n"
             f"restore_dependencies_only {'0' * 64}\n"
         )
         env = os.environ.copy()

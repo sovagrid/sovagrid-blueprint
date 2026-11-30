@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -41,11 +43,17 @@ def fixture_key(seed=0):
     return blob, fingerprint
 
 
-def challenge(path: Path, nonce: str, prompt: str) -> bytes:
+@contextmanager
+def send_challenge(path: Path, nonce: str, prompt: str):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(2)
         client.connect(str(path))
         client.sendall(json.dumps({"nonce": nonce, "prompt": prompt}).encode() + b"\n")
+        yield client
+
+
+def challenge(path: Path, nonce: str, prompt: str) -> bytes:
+    with send_challenge(path, nonce, prompt) as client:
         result = bytearray()
         while True:
             part = client.recv(2048)
@@ -136,12 +144,25 @@ class AskpassTests(unittest.TestCase):
             self.assertEqual(bytes(broker._secret), b"\0" * len("private-test-password"))
 
     def test_key_passphrase_and_wrong_local_peer(self):
+        challenge_sent = threading.Event()
+
+        def wrong_peer_uid(_connection):
+            # Keep denial from racing the write of the complete request.
+            challenge_sent.wait(2)
+            return os.geteuid() + 1
+
         with tempfile.TemporaryDirectory() as directory:
             broker = AskpassBroker(Path(directory) / "broker.sock", "private_key", "phrase",
-                                   peer_uid=lambda _connection: os.geteuid() + 1)
+                                   peer_uid=wrong_peer_uid)
             try:
                 nonce = broker.arm()
-                self.assertEqual(challenge(broker.path, nonce, "Enter passphrase for key '/tmp/id':"), b"")
+                with send_challenge(broker.path, nonce, "Enter passphrase for key '/tmp/id':") as client:
+                    challenge_sent.set()
+                    reply = b""
+                    # A close with unread request bytes can be reported as a reset.
+                    with suppress(ConnectionResetError):
+                        reply = client.recv(2048)
+                    self.assertEqual(reply, b"")
             finally:
                 broker.close()
             broker = AskpassBroker(Path(directory) / "broker.sock", "private_key", "phrase",
