@@ -21,6 +21,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sovagrid_connect.enrollment_types import PreflightReply
 
 # The vendored package is part of the five-root source manifest. It is loaded
 # from the Blueprint component, never from a dynamic site-package or PYTHONPATH.
@@ -136,7 +141,7 @@ _MAX_TIMEOUT = 120
 class LocalHubFacade:
     """The Hub is on this host; EnrollmentAPI still uses its loopback API."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.options = ConnectionOptions(host="127.0.0.1", user="root", port=22,
                                          local_port=_HUB_API_PORT).validated()
         self.url = f"http://127.0.0.1:{_HUB_API_PORT}/"
@@ -150,7 +155,7 @@ class LocalHubFacade:
         self._alive = False
 
 
-def _kill_group(process: subprocess.Popen) -> None:
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -160,7 +165,8 @@ def _kill_group(process: subprocess.Popen) -> None:
 
 
 def _bounded_python(script: str, payload: bytes, timeout: float, cancelled: threading.Event,
-                    *, popen=subprocess.Popen, on_spawn=None) -> tuple[bytes, int]:
+                    *, popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+                    on_spawn: Callable[[subprocess.Popen[bytes]], None] | None = None) -> tuple[bytes, int]:
     """Run one fixed Python snippet without a shell and with bounded pipe data.
 
     The child gets a clean environment and a private process group. Any timeout,
@@ -184,14 +190,13 @@ def _bounded_python(script: str, payload: bytes, timeout: float, cancelled: thre
         on_spawn(process)
     output = bytearray()
     remaining = memoryview(payload)
-    stdin_open = process.stdin is not None
     stdout_open = process.stdout is not None
     selector = selectors.DefaultSelector()
     failed_write = False
     completed = False
     deadline = time.monotonic() + timeout
     try:
-        if not stdin_open or not stdout_open:
+        if process.stdin is None or process.stdout is None:
             raise _agent_rpc.RPCError("SSH_FAILED")
         os.set_blocking(process.stdin.fileno(), False)
         os.set_blocking(process.stdout.fileno(), False)
@@ -200,7 +205,6 @@ def _bounded_python(script: str, payload: bytes, timeout: float, cancelled: thre
             selector.register(process.stdin, selectors.EVENT_WRITE)
         else:
             process.stdin.close()
-            stdin_open = False
         while stdout_open or process.poll() is None:
             if cancelled.is_set():
                 raise _agent_rpc.RPCError("CANCELLED")
@@ -224,7 +228,6 @@ def _bounded_python(script: str, payload: bytes, timeout: float, cancelled: thre
                     if not remaining or failed_write:
                         selector.unregister(process.stdin)
                         process.stdin.close()
-                        stdin_open = False
                 else:
                     try:
                         chunk = os.read(process.stdout.fileno(), min(4096, MAX_RPC - len(output) + 1))
@@ -262,14 +265,17 @@ def _bounded_python(script: str, payload: bytes, timeout: float, cancelled: thre
 class LocalHubRPC(_agent_rpc.AgentRPC):
     """AgentRPC's strict protocol over a local root process instead of SSH."""
 
-    def __init__(self, options: ConnectionOptions, *, role: str, progress=None,
-                 popen=subprocess.Popen, root_check=os.geteuid):
+    def __init__(self, options: ConnectionOptions, *, role: str,
+                 progress: Callable[[str], None] | None = None,
+                 popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+                 root_check: Callable[[], int] = os.geteuid) -> None:
         if role != "hub" or options.validated() != LocalHubFacade().options:
             raise ValueError("Local Hub RPC accepts only this host's fixed Hub identity")
         self._root_check = root_check
         super().__init__(options, role="hub", progress=progress, popen=popen)
 
-    def _exchange(self, script, chunks, timeout, *, prefix=None):
+    def _exchange(self, script: str, chunks: Iterable[bytes], timeout: float,
+                  *, prefix: str | None = None) -> tuple[bytes, int]:
         if self._root_check() != 0:
             raise _agent_rpc.RPCError("ROOT_REQUIRED")
         if script not in (_agent_rpc._PREFLIGHT, _agent_rpc._CALL_SCRIPT) or prefix not in (None, ""):
@@ -280,7 +286,7 @@ class LocalHubRPC(_agent_rpc.AgentRPC):
                 if not isinstance(chunk, bytes) or len(raw) + len(chunk) > MAX_RPC:
                     raise _agent_rpc.RPCError("INVALID_REQUEST")
                 raw.extend(chunk)
-            def on_spawn(process):
+            def on_spawn(process: subprocess.Popen[bytes]) -> None:
                 with self._lock:
                     self._process = process
             return _bounded_python(script, bytes(raw), timeout, self._cancelled,
@@ -290,7 +296,7 @@ class LocalHubRPC(_agent_rpc.AgentRPC):
             with self._lock:
                 self._process = None
 
-    def preflight(self):
+    def preflight(self) -> PreflightReply:
         if self._root_check() != 0:
             raise _agent_rpc.RPCError("ROOT_REQUIRED")
         platform = super().preflight()

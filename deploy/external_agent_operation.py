@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import TypedDict, cast
 
 
 sys.dont_write_bytecode = True
@@ -32,6 +33,24 @@ PHASES = frozenset(("accepted", "running", "complete", "failed", "uncertain"))
 MAX_DOCUMENT = 1024
 MAX_OUTPUT = 4096
 APPLY_TIMEOUT = 910
+
+
+class OperationRequest(TypedDict):
+    format: int
+    request_id: str
+    archive_sha256: str
+    current_hub_manifest_sha256: str
+    external_agent_manifest_sha256: str
+    review_sha256: str
+
+
+class OperationStatus(TypedDict):
+    format: int
+    request_id: str
+    phase: str
+    created_at: int
+    updated_at: int
+    error: str | None
 
 
 class Refused(RuntimeError):
@@ -92,7 +111,7 @@ def _read(path: Path) -> bytes:
         os.close(descriptor)
 
 
-def _pairs(items):
+def _pairs(items: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in items:
         _need(key not in value, "UNSAFE_STATE")
@@ -100,7 +119,7 @@ def _pairs(items):
     return value
 
 
-def _decode(raw: bytes) -> dict:
+def _decode(raw: bytes) -> dict[str, object]:
     _need(0 < len(raw) <= MAX_DOCUMENT, "UNSAFE_STATE")
     try:
         value = json.loads(raw, object_pairs_hook=_pairs)
@@ -109,35 +128,36 @@ def _decode(raw: bytes) -> dict:
     _need(type(value) is dict and
           (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode() == raw,
           "UNSAFE_STATE")
-    return value
+    return cast(dict[str, object], value)
 
 
-def _request(path: Path, request_id: str) -> dict:
+def _request(path: Path, request_id: str) -> OperationRequest:
     value = _decode(_read(path / "request.json"))
     _need(set(value) == {"format", "request_id", "archive_sha256",
                          "current_hub_manifest_sha256", "external_agent_manifest_sha256",
                          "review_sha256"} and type(value["format"]) is int and
           value["format"] == 1 and value["request_id"] == request_id and
-          all(isinstance(value[key], str) and SHA.fullmatch(value[key]) is not None
-              for key in ("archive_sha256", "current_hub_manifest_sha256",
-                          "external_agent_manifest_sha256", "review_sha256")),
+          all(isinstance(item, str) and SHA.fullmatch(item) is not None
+              for item in (value[key] for key in ("archive_sha256", "current_hub_manifest_sha256",
+                          "external_agent_manifest_sha256", "review_sha256"))),
           "UNSAFE_STATE")
-    return value
+    return cast(OperationRequest, value)
 
 
-def _status(path: Path, request_id: str) -> dict:
+def _status(path: Path, request_id: str) -> OperationStatus:
     value = _decode(_read(path / "status.json"))
+    created, updated, error = value.get("created_at"), value.get("updated_at"), value.get("error")
     _need(set(value) == {"format", "request_id", "phase", "created_at", "updated_at",
                          "error"} and type(value["format"]) is int and
           value["format"] == 1 and value["request_id"] == request_id and
-          value["phase"] in PHASES and type(value["created_at"]) is int and
-          type(value["updated_at"]) is int and
-          1 <= value["created_at"] <= value["updated_at"] <= 253402300799 and
+          value["phase"] in PHASES and type(created) is int and
+          type(updated) is int and
+          1 <= created <= updated <= 253402300799 and
           ((value["error"] is None) == (value["phase"] in
             ("accepted", "running", "complete"))) and
-          (value["error"] is None or isinstance(value["error"], str) and
-           ERROR.fullmatch(value["error"]) is not None), "UNSAFE_STATE")
-    return value
+          (error is None or isinstance(error, str) and
+           ERROR.fullmatch(error) is not None), "UNSAFE_STATE")
+    return cast(OperationStatus, value)
 
 
 def _sync(path: Path) -> None:
@@ -148,7 +168,7 @@ def _sync(path: Path) -> None:
         os.close(descriptor)
 
 
-def _write_status(path: Path, value: dict) -> None:
+def _write_status(path: Path, value: OperationStatus) -> None:
     raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
     _need(len(raw) <= MAX_DOCUMENT, "UNSAFE_STATE")
     temporary = path / (".status." + os.urandom(8).hex())
@@ -166,7 +186,7 @@ def _write_status(path: Path, value: dict) -> None:
 
 
 def _transition(path: Path, request_id: str, expected: frozenset[str], phase: str,
-                error: str | None = None) -> dict:
+                error: str | None = None) -> OperationStatus:
     descriptor = os.open(path / "status.lock", os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         info = os.fstat(descriptor)

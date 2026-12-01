@@ -22,6 +22,10 @@ import stat
 import sys
 import tarfile
 import tempfile
+from typing import TYPE_CHECKING, BinaryIO, cast
+
+if TYPE_CHECKING:
+    from sovagrid_connect.enrollment_records import EnrollmentRecord
 
 
 SOURCE_ROOT = Path("/opt/sovagrid-src")
@@ -115,7 +119,7 @@ def _read_regular(path: Path, uid: int, limit: int) -> tuple[bytes, int]:
         return data, stat.S_IMODE(info.st_mode)
 
 
-def _unique_object(pairs):
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         _need(key not in result)
@@ -144,7 +148,7 @@ def _manifest(source: Path, uid: int) -> tuple[bytes, dict[str, str]]:
         _need(type(digest) is str and _SHA.fullmatch(digest) is not None)
     for component, value in components.items():
         _need(type(value) is dict and set(value) == {"commit", "file_count"}
-              and type(value["commit"]) is str and _COMMIT.fullmatch(value["commit"])
+              and type(value["commit"]) is str and _COMMIT.fullmatch(value["commit"]) is not None
               and type(value["file_count"]) is int and value["file_count"] >= 1
               and value["file_count"] == sum(name.startswith(component + "/") for name in hashes))
     _need({item.name for item in source.iterdir()} == COMPONENTS | {"sovagrid-bundle.json"})
@@ -170,7 +174,7 @@ def _manifest(source: Path, uid: int) -> tuple[bytes, dict[str, str]]:
                 _need(_GENERATED.fullmatch(relative) is not None)
                 _read_regular(path, uid, _MAX_FILE)
     _need(seen == set(hashes))
-    return raw, hashes
+    return raw, cast(dict[str, str], hashes)
 
 
 def _entry(name: str, mode: int, *, directory: bool = False, size: int = 0) -> tarfile.TarInfo:
@@ -183,7 +187,7 @@ def _entry(name: str, mode: int, *, directory: bool = False, size: int = 0) -> t
     return item
 
 
-def _build(stream, source: Path, raw: bytes, hashes: dict[str, str], uid: int) -> None:
+def _build(stream: BinaryIO, source: Path, raw: bytes, hashes: dict[str, str], uid: int) -> None:
     files = sorted(hashes)
     directories = set(COMPONENTS)
     for name in files:
@@ -217,7 +221,7 @@ def _verify_connect_bundle(path: Path, manifest: bytes) -> None:
         from sovagrid_connect.installer import InstallError
         for module in (sys.modules["sovagrid_connect.agent_enrollment"],
                        sys.modules["sovagrid_connect.installer"]):
-            Path(module.__file__).resolve().relative_to(vendor)
+            Path(cast(str, module.__file__)).resolve().relative_to(vendor)
     except (ImportError, KeyError, ValueError, TypeError, AttributeError):
         raise BundleError("RUNTIME_UNAVAILABLE") from None
     try:
@@ -297,7 +301,7 @@ def _prune_unused(directory: Path, current: Path, uid: int, jobs_root: Path) -> 
         except BlockingIOError:
             return
         try:
-            records = EnrollmentJournal(jobs_root).list()
+            records = cast("list[EnrollmentRecord]", EnrollmentJournal(jobs_root).list())
         except EnrollmentJournalError:
             return
         protected = {current}

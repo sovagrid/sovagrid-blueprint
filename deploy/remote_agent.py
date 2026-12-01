@@ -35,6 +35,14 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable, Iterator, Mapping, Set
+from typing import TYPE_CHECKING, IO, Literal, TypeGuard, TypedDict, cast, overload
+
+if TYPE_CHECKING:
+    from deploy.remote_agent_types import (Account, BundleManifest, EnrollmentState, Group,
+                                           HubEnrollment, Transport, FeatureHelper, FeatureFailure)
+    from sovagrid_connect.enrollment_types import (HelperReply, HelperRequest, HubTrust,
+                                                   PlatformIdentity, Registration, TargetIdentity)
 
 PROTOCOL = 1
 SOVAGRID_MIN_PYTHON = '3.10'
@@ -62,7 +70,7 @@ STAGE = re.compile(r"/var/tmp/sovagrid-agent-enroll\.[A-Za-z0-9_-]{8,32}/source\
 
 
 class Refuse(Exception):
-    def __init__(self, code):
+    def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
 
@@ -72,14 +80,14 @@ def require(condition: object, code: str = 'INVALID_REQUEST') -> None:
         raise Refuse(code)
 
 
-def valid_manifest_source_name(name):
+def valid_manifest_source_name(name: object) -> TypeGuard[str]:
     """Use the same path grammar for packaging and installed source checks."""
     return (isinstance(name, str) and len(name) <= 240
             and re.fullmatch(r"[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)*", name) is not None
             and all(part not in (".", "..") for part in name.split("/")))
 
 
-def unique_object(pairs):
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         require(key not in value)
@@ -87,33 +95,34 @@ def unique_object(pairs):
     return value
 
 
-def encode(value):
+def encode(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-def digest(value):
+def digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def canonical_uuid(value):
+def canonical_uuid(value: object) -> str:
     try:
         require(isinstance(value, str) and str(uuid.UUID(value)) == value)
     except (ValueError, AttributeError):
         raise Refuse("INVALID_REQUEST") from None
-    return value
+    return cast(str, value)
 
 
-def integer(value, low, high):
+def integer(value: object, low: int, high: int) -> TypeGuard[int]:
     return type(value) is int and low <= value <= high
 
 
-def exact(value, fields):
+def exact(value: object, fields: Set[str]) -> dict[str, object]:
     require(isinstance(value, dict) and set(value) == set(fields))
-    return value
+    return cast(dict[str, object], value)
 
 
-def public_key(value):
+def public_key(value: object) -> tuple[str, str]:
     require(isinstance(value, str) and len(value) <= 128 and value.count(" ") == 1)
+    value = cast(str, value)
     kind, blob = value.split(" ")
     require(kind == "ssh-ed25519")
     try:
@@ -127,12 +136,13 @@ def public_key(value):
     return value, fingerprint
 
 
-def username(server_id):
+def username(server_id: str) -> str:
     return "sgt_" + base64.b32encode(uuid.UUID(canonical_uuid(server_id)).bytes).decode("ascii").lower().rstrip("=")
 
 
-def public_ca(value):
+def public_ca(value: object) -> str:
     require(isinstance(value, str) and value.isascii() and 1 <= len(value) <= 16384)
+    value = cast(str, value)
     pattern = r"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/\r\n=]+-----END CERTIFICATE-----"
     certificates = re.findall(pattern, value)
     require(1 <= len(certificates) <= 16 and not re.sub(pattern, "", value).strip(" \t\r\n"))
@@ -145,7 +155,8 @@ def public_ca(value):
     return value
 
 
-def validate_registration(value, identity, *, states):
+def validate_registration(value: object, identity: Mapping[str, object], *, states: Set[str]) -> Registration:
+    value = cast("Registration", value)
     exact(value, {"id", "server_id", "name", "state", "revision", "created_at", "last_seen"})
     require(value["id"] == identity["enrollment_id"] and value["server_id"] == identity["server_id"])
     require(isinstance(value["name"], str) and 1 <= len(value["name"]) <= 80
@@ -157,7 +168,8 @@ def validate_registration(value, identity, *, states):
     return value
 
 
-def validate_request(action, value):
+def validate_request(action: str, value: object) -> HelperRequest:
+    value = cast("HelperRequest", value)
     require(action in ACTIONS)
     if action in FEATURE_ACTIONS:
         fields = {"protocol", "server_id"}
@@ -234,15 +246,19 @@ def validate_request(action, value):
 
 class Files:
     """Path operations are always rooted in fixed paths; root is injectable only by tests."""
-    def __init__(self, root=Path("/"), *, owner=0):
+    def __init__(self, root: Path = Path("/"), *, owner: int = 0) -> None:
         self.root = Path(root)
         self.owner = owner
 
-    def path(self, absolute):
+    def path(self, absolute: str) -> Path:
         require(isinstance(absolute, str) and absolute.startswith("/") and ".." not in Path(absolute).parts)
         return self.root / absolute.lstrip("/")
 
-    def inspect(self, absolute, *, directory=False, private=False, missing=False):
+    @overload
+    def inspect(self, absolute: str, *, directory: bool = False, private: bool = False, missing: Literal[False] = False) -> os.stat_result: ...
+    @overload
+    def inspect(self, absolute: str, *, directory: bool = False, private: bool = False, missing: bool) -> os.stat_result | None: ...
+    def inspect(self, absolute: str, *, directory: bool = False, private: bool = False, missing: bool = False) -> os.stat_result | None:
         item = self.path(absolute)
         try:
             # Check every existing component; resolve() would conceal symlinks.
@@ -267,7 +283,11 @@ class Files:
             require(stat.S_IMODE(info.st_mode) == (0o700 if directory else 0o600), "OWNERSHIP_CONFLICT")
         return info
 
-    def read(self, absolute, *, limit=MAX_RPC, private=False, missing=False):
+    @overload
+    def read(self, absolute: str, *, limit: int = MAX_RPC, private: bool = False, missing: Literal[False] = False) -> bytes: ...
+    @overload
+    def read(self, absolute: str, *, limit: int = MAX_RPC, private: bool = False, missing: bool) -> bytes | None: ...
+    def read(self, absolute: str, *, limit: int = MAX_RPC, private: bool = False, missing: bool = False) -> bytes | None:
         info = self.inspect(absolute, private=private, missing=missing)
         if info is None:
             return None
@@ -282,7 +302,7 @@ class Files:
         finally:
             os.close(fd)
 
-    def mkdir(self, absolute, mode=0o700):
+    def mkdir(self, absolute: str, mode: int = 0o700) -> None:
         item = self.path(absolute)
         parent = str(Path(absolute).parent)
         if not self.path(parent).exists():
@@ -304,7 +324,7 @@ class Files:
         self.inspect(absolute, directory=True)
         require(stat.S_IMODE(item.lstat().st_mode) == mode, "OWNERSHIP_CONFLICT")
 
-    def write(self, absolute, data, *, mode=0o600, gid=None):
+    def write(self, absolute: str, data: bytes, *, mode: int = 0o600, gid: int | None = None) -> None:
         require(isinstance(data, bytes), "STATE_CONFLICT")
         parent = str(Path(absolute).parent)
         self.inspect(parent, directory=True)
@@ -330,11 +350,11 @@ class Files:
 
 
 class Source:
-    def __init__(self, files, source):
+    def __init__(self, files: Files, source: str) -> None:
         self.files = files
         self.source = str(source).rstrip("/")
 
-    def verify(self):
+    def verify(self) -> tuple[str, BundleManifest]:
         self.files.inspect(self.source, directory=True)
         raw = self.files.read(self.source + "/sovagrid-bundle.json", limit=512 * 1024)
         try:
@@ -374,18 +394,22 @@ class Source:
                     and record["file_count"] == sum(name.startswith(component + "/") for name in actual), "SOURCE_UNTRUSTED")
         require(b"SOVAGRID_REMOTE_AGENT_HELPER_V1" in self.files.read(self.source + "/" + SELF_NAME, limit=1024 * 1024),
                 "SOURCE_UNTRUSTED")
-        return digest(raw), manifest
+        return digest(raw), cast("BundleManifest", manifest)
 
 
 class Commands:
     """Fixed argv only; command output is private implementation data, never RPC errors."""
-    def run(self, argv, *, timeout=20, input_data=None, limit=32768, check=True, user=None, group=None, capture=True):
+    def run(self, argv: list[str], *, timeout: float = 20, input_data: bytes | None = None, limit: int = 32768, check: bool = True, user: int | None = None, group: int | None = None, capture: bool = True) -> tuple[int, bytes]:
         import selectors
         require(isinstance(argv, list) and argv and all(isinstance(item, str) for item in argv), "INTERNAL_ERROR")
-        options = {}
+        class UserOptions(TypedDict, total=False):
+            user: int
+            group: int
+            extra_groups: list[int]
+        options: UserOptions = {}
         if user is not None:
             require(integer(user, 1, 2**31 - 1) and integer(group, 1, 2**31 - 1), "INTERNAL_ERROR")
-            options.update(user=user, group=group, extra_groups=[])
+            options.update({"user": user, "group": cast(int, group), "extra_groups": []})
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
                                 start_new_session=True, bufsize=0,
@@ -398,8 +422,9 @@ class Commands:
         try:
             if input_data is not None:
                 require(isinstance(input_data, bytes) and len(input_data) <= 4096, "INTERNAL_ERROR")
-                proc.stdin.write(input_data)
-                proc.stdin.close()
+                input_pipe = cast(IO[bytes], proc.stdin)
+                input_pipe.write(input_data)
+                input_pipe.close()
             if not capture:
                 try:
                     code = proc.wait(timeout=max(0.01, deadline - time.monotonic()))
@@ -408,8 +433,9 @@ class Commands:
                 require(not check or code == 0, "SERVICE_FAILED")
                 completed = True
                 return code, b""
-            os.set_blocking(proc.stdout.fileno(), False)
-            selector.register(proc.stdout, selectors.EVENT_READ)
+            output_pipe = cast(IO[bytes], proc.stdout)
+            os.set_blocking(output_pipe.fileno(), False)
+            selector.register(output_pipe, selectors.EVENT_READ)
             while selector.get_map() or proc.poll() is None:
                 remaining = deadline - time.monotonic()
                 require(remaining > 0, "SERVICE_FAILED")
@@ -471,13 +497,13 @@ Match all
 
 
 class Enrollment:
-    def __init__(self, *, root=Path("/"), owner=0, executable=None, commands=None):
+    def __init__(self, *, root: Path = Path("/"), owner: int = 0, executable: str | None = None, commands: Commands | None = None) -> None:
         self.files = Files(root, owner=owner)
         self.commands = commands or Commands()
         self.executable = executable or str(Path(__file__).absolute())
-        self._source = None
+        self._source: tuple[str, BundleManifest] | None = None
 
-    def load_json(self, path, *, missing=False, limit=MAX_RPC):
+    def load_json(self, path: str, *, missing: bool = False, limit: int = MAX_RPC) -> dict[str, object] | None:
         data = self.files.read(path, private=True, missing=missing, limit=limit)
         if data is None:
             return None
@@ -486,17 +512,17 @@ class Enrollment:
         except (ValueError, UnicodeError):
             raise Refuse("STATE_CONFLICT") from None
         require(isinstance(value, dict), "STATE_CONFLICT")
-        return value
+        return cast(dict[str, object], value)
 
-    def load_state(self, side):
+    def load_state(self, side: str) -> EnrollmentState | None:
         state = self.load_json(HUB_STATE if side == "hub" else TARGET_STATE, missing=True, limit=MAX_STATE)
         if state is not None:
             require(state.get("protocol") == 1 and type(state.get("protocol")) is int,
                     "STATE_CONFLICT")
-        return state
+        return cast("EnrollmentState | None", state)
 
     @contextlib.contextmanager
-    def locked(self, side, *, readonly=False):
+    def locked(self, side: str, *, readonly: bool = False) -> Iterator[None]:
         directory = HUB_STATE_DIR if side == "hub" else TARGET_STATE_DIR
         if readonly:
             self.files.inspect(directory, directory=True, private=True)
@@ -520,12 +546,12 @@ class Enrollment:
         finally:
             os.close(fd)
 
-    def save_state(self, side, state):
+    def save_state(self, side: str, state: EnrollmentState) -> None:
         raw = encode(state) + b"\n"
         require(len(raw) <= MAX_STATE, "STATE_CONFLICT")
         self.files.write(HUB_STATE if side == "hub" else TARGET_STATE, raw)
 
-    def source(self, side):
+    def source(self, side: str) -> tuple[str, BundleManifest]:
         if side == "hub":
             require(self.executable == "/opt/sovagrid-src/" + SELF_NAME, "SOURCE_UNTRUSTED")
             source = "/opt/sovagrid-src"
@@ -535,6 +561,7 @@ class Enrollment:
         if self.executable == TARGET_HELPER:
             state = self.load_state("target")
             require(state is not None, "SOURCE_UNTRUSTED")
+            state = cast("EnrollmentState", state)
             raw = self.files.read("/opt/sovagrid-agent-installer/source-manifest.json", limit=512 * 1024)
             require(digest(raw) == state.get("source_manifest_sha256"), "SOURCE_CHANGED")
             manifest = json.loads(raw, object_pairs_hook=unique_object)
@@ -546,15 +573,15 @@ class Enrollment:
             for path, expected in expected_files.items():
                 require(digest(self.files.read(path, limit=32 * 1024**2)) == expected, "SOURCE_CHANGED")
             return digest(raw), manifest
-        path = Path(self.executable)
-        require(path.as_posix().endswith("/" + SELF_NAME), "SOURCE_UNTRUSTED")
-        source = path.parents[2].as_posix()
+        helper_path = Path(self.executable)
+        require(helper_path.as_posix().endswith("/" + SELF_NAME), "SOURCE_UNTRUSTED")
+        source = helper_path.parents[2].as_posix()
         require(STAGE.fullmatch(source), "SOURCE_UNTRUSTED")
-        self.files.inspect(str(path.parents[3]), directory=True, private=True)
+        self.files.inspect(str(helper_path.parents[3]), directory=True, private=True)
         return Source(self.files, source).verify()
 
     @staticmethod
-    def installed_projection(manifest):
+    def installed_projection(manifest: BundleManifest) -> dict[str, str]:
         require(isinstance(manifest, dict) and isinstance(manifest.get("sha256"), dict)
                 and SELF_NAME in manifest["sha256"], "SOURCE_UNTRUSTED")
         projection = {TARGET_HELPER: manifest["sha256"][SELF_NAME]}
@@ -574,7 +601,7 @@ class Enrollment:
                  "/opt/sovagrid-agent/deploy/sovagrid-agent.service"} <= set(projection), "SOURCE_UNTRUSTED")
         return projection
 
-    def platform(self):
+    def platform(self) -> PlatformIdentity:
         require(sys.platform == 'linux' and self.files.path('/proc/self').is_dir(), 'UNSUPPORTED_PLATFORM')
         require(sys.version_info >= tuple(map(int, SOVAGRID_MIN_PYTHON.split('.')))
                 and self.files.path('/run/systemd/system').is_dir(), 'UNSUPPORTED_SYSTEMD')
@@ -587,16 +614,16 @@ class Enrollment:
                                     'import sys; sys.exit(0 if sys.version_info >= tuple(map(int, sys.argv[1].split("."))) else 1)',
                                     SOVAGRID_MIN_PYTHON], check=False)
         require(code == 0, 'UNSUPPORTED_PLATFORM')
-        values = {}
+        values: dict[str, str] = {}
         for name in ('/usr/lib/os-release', '/etc/os-release'):
             try:
                 raw = self.files.read(name, limit=8192, missing=True)
                 if raw is None:
                     continue
-                raw = raw.decode('utf-8')
+                text = raw.decode('utf-8')
             except (Refuse, OSError, UnicodeError):
                 continue
-            for line in raw.splitlines():
+            for line in text.splitlines():
                 if '=' in line and not line.startswith('#'):
                     key, value = line.split('=', 1)
                     values[key] = value.strip('"\'')
@@ -607,13 +634,13 @@ class Enrollment:
         version = values.get('VERSION_ID', 'rolling' if distribution == 'arch' else 'unknown')
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}', version) is None:
             version = 'unknown'
-        identity = ({'ubuntu_version': version} if distribution == 'ubuntu' else
+        identity: PlatformIdentity = ({'ubuntu_version': version} if distribution == 'ubuntu' else
                     {'distribution': distribution, 'version': version})
         return {**identity, 'python_version': platform.python_version(),
-                'systemd_version': match.group(1).decode('ascii')}
+                'systemd_version': cast(re.Match[bytes], match).group(1).decode('ascii')}
 
-    def features(self, side):
-        paths = ("/etc/sovagrid/.agent-unit-managed-by-run-sh",
+    def features(self, side: str) -> dict[str, str | None]:
+        paths: tuple[str, ...] = ("/etc/sovagrid/.agent-unit-managed-by-run-sh",
                  "/etc/sovagrid/.terminal-unit-managed-by-run-sh",
                  "/etc/sovagrid/.journal-managed-by-run-sh",
                  "/etc/sovagrid/.vpn-unit-managed-by-run-sh",
@@ -627,13 +654,13 @@ class Enrollment:
             result[path] = digest(value) if value is not None else None
         return result
 
-    def policy_snapshot(self, side):
+    def policy_snapshot(self, side: str) -> dict[str, str | None] | Transport | None:
         if side == "target":
             state = self.load_state("target")
             return state.get("transport") if state else None
-        entries = {}
+        entries: dict[str, str | None] = {}
         total = 0
-        def visit(path, stack=()):
+        def visit(path: str, stack: tuple[str, ...] = ()) -> None:
             nonlocal total
             require(path not in stack and len(stack) < 16 and len(entries) < 256,
                     "SSH_POLICY_CONFLICT")
@@ -683,12 +710,12 @@ class Enrollment:
         entries["effective"] = digest(effective)
         return entries
 
-    def cas(self, side):
+    def cas(self, side: str) -> dict[str, str]:
         source_sha, _ = self.source(side)
         state = self.load_state(side)
-        owned = {}
-        directories = {}
-        accounts = {}
+        owned: dict[str, object] = {}
+        directories: dict[str, object] = {}
+        accounts: dict[str, dict[str, object] | None] = {}
         group_state = None
         if side == "hub":
             try:
@@ -709,7 +736,7 @@ class Enrollment:
                                       "groups": sorted(os.getgrouplist(name, item.pw_gid))}
                     if side == "hub":
                         _, expiry = self.commands.run(["/usr/bin/chage", "--list", name], limit=4096)
-                        accounts[name]["expiry_sha256"] = digest(expiry)
+                        cast(dict[str, object], accounts[name])["expiry_sha256"] = digest(expiry)
                 except KeyError:
                     accounts[name] = None
             for path, expected in state.get("owned_files", {}).items():
@@ -728,10 +755,14 @@ class Enrollment:
                 "state_sha256": digest(encode({"manifest": state, "files": owned, "directories": directories,
                                                "accounts": accounts, "group": group_state}))}
 
-    def check_cas(self, side, expected):
+    def check_cas(self, side: str, expected: Mapping[str, str]) -> None:
         require(self.cas(side) == expected, "STALE_PREVIEW")
 
-    def target_state(self, request_id, *, required=False):
+    @overload
+    def target_state(self, request_id: str, *, required: Literal[True]) -> EnrollmentState: ...
+    @overload
+    def target_state(self, request_id: str, *, required: Literal[False] = False) -> EnrollmentState | None: ...
+    def target_state(self, request_id: str, *, required: bool = False) -> EnrollmentState | None:
         state = self.load_state("target")
         if state is None:
             require(not required, "STATE_CONFLICT")
@@ -757,15 +788,15 @@ class Enrollment:
         return state
 
     @staticmethod
-    def public_target(state):
+    def public_target(state: EnrollmentState | None) -> TargetIdentity | None:
         if state is None:
             return None
         result = {**state["identity"], "phase": state["phase"], "local_port": state.get("local_port")}
         for key in ("agent_token_sha256", "ssh_public_key", "ssh_key_fingerprint"):
             result[key] = state.get(key)
-        return result
+        return cast("TargetIdentity", result)
 
-    def target_conflicts(self, state):
+    def target_conflicts(self, state: EnrollmentState | None) -> None:
         if state is not None:
             return
         for absolute in ("/opt/sovagrid-agent", "/opt/sovagrid-agent-installer", "/etc/sovagrid",
@@ -789,7 +820,7 @@ class Enrollment:
                 else:
                     raise Refuse("OWNERSHIP_CONFLICT")
 
-    def hub_trust(self):
+    def hub_trust(self) -> HubTrust:
         _, effective = self.commands.run(["/usr/sbin/sshd", "-T"])
         enabled = {line.split(maxsplit=1)[1] for line in effective.decode("utf-8").splitlines()
                    if line.startswith("hostkey ")}
@@ -805,7 +836,7 @@ class Enrollment:
             raise Refuse("TLS_VERIFY_FAILED") from None
         return {"hub_host_key": key, "hub_ca_pem": ca}
 
-    def preview(self, side, value):
+    def preview(self, side: str, value: HelperRequest) -> HelperReply:
         # This entire path is deliberately read-only: no mkdir/flock/apt or
         # SSH reload. Mutations recompute its snapshot after taking the lock.
         if side == "target":
@@ -823,9 +854,11 @@ class Enrollment:
                 pass
             else:
                 raise Refuse("OWNERSHIP_CONFLICT")
-        return {"cas": self.cas(side), "helper_v1": True, **self.hub_trust()}
+        trust = self.hub_trust()
+        return {"cas": self.cas(side), "helper_v1": True,
+                "hub_host_key": trust["hub_host_key"], "hub_ca_pem": trust["hub_ca_pem"]}
 
-    def owned_directory(self, side, state, path, mode=0o755):
+    def owned_directory(self, side: str, state: EnrollmentState, path: str, mode: int = 0o755) -> None:
         directories = state.setdefault("owned_directories", {})
         if path not in directories:
             require(not self.files.path(path).exists() and not self.files.path(path).is_symlink(), "OWNERSHIP_CONFLICT")
@@ -834,7 +867,7 @@ class Enrollment:
         require(directories[path] == mode, "STATE_CONFLICT")
         self.files.mkdir(path, mode)
 
-    def owned_write(self, side, state, path, data, *, mode=0o600, gid=None):
+    def owned_write(self, side: str, state: EnrollmentState, path: str, data: bytes, *, mode: int = 0o600, gid: int | None = None) -> None:
         current = self.files.read(path, limit=32 * 1024**2, missing=True)
         old = digest(current) if current is not None else None
         new = digest(data)
@@ -856,7 +889,7 @@ class Enrollment:
         del pending[path]
         self.save_state(side, state)
 
-    def account(self, side, state, name, *, role, group_name=None, enrollment_id=None):
+    def account(self, side: str, state: EnrollmentState, name: str, *, role: str, group_name: str | None = None, enrollment_id: str | None = None) -> pwd.struct_passwd:
         accounts = state.setdefault("accounts", {})
         home = "/var/lib/sovagrid-agent" if role == "agent" else "/var/empty/" + name
         operation = enrollment_id or state["identity"]["enrollment_id"]
@@ -870,7 +903,7 @@ class Enrollment:
                 raise Refuse("OWNERSHIP_CONFLICT")
             # The stable full operation comment plus durable intent allows a
             # retry after useradd succeeded but its response was lost.
-            record = {"uid": None, "gid": None, "home": home, "comment": comment}
+            record: Account = {"uid": None, "gid": None, "home": home, "comment": comment}
             if side == "hub":
                 reserved = set()
                 for other in accounts.values():
@@ -887,7 +920,7 @@ class Enrollment:
                         selected = candidate
                         break
                 require(selected is not None, "OWNERSHIP_CONFLICT")
-                record["requested_uid"] = selected
+                record["requested_uid"] = cast(int, selected)
             accounts[name] = record
             self.save_state(side, state)
         record = accounts[name]
@@ -925,13 +958,13 @@ class Enrollment:
         require(set(os.getgrouplist(name, entry.pw_gid)) == {entry.pw_gid}, "OWNERSHIP_CONFLICT")
         if side == "hub":
             require(entry.pw_uid == record["requested_uid"] and group_name == HUB_GROUP
-                    and isinstance(state.get("group"), dict) and entry.pw_gid == state["group"].get("gid"),
+                    and isinstance(state.get("group"), dict) and entry.pw_gid == cast("Group", state["group"]).get("gid"),
                     "OWNERSHIP_CONFLICT")
-        record.update(uid=entry.pw_uid, gid=entry.pw_gid)
+        record.update({"uid": entry.pw_uid, "gid": entry.pw_gid})
         self.save_state(side, state)
         return entry
 
-    def dependencies_present(self):
+    def dependencies_present(self) -> bool:
         for name in ('/usr/bin/python3', '/usr/bin/ssh', '/usr/bin/ssh-keygen'):
             target = self.files.path(name)
             if not target.is_file() or not os.access(target, os.X_OK):
@@ -941,7 +974,7 @@ class Enrollment:
         except (OSError, ssl.SSLError):
             return False
 
-    def prerequisites(self):
+    def prerequisites(self) -> None:
         if self.dependencies_present():
             return
         for name in ('/usr/bin/apt-get', '/usr/bin/dpkg-query'):
@@ -952,7 +985,7 @@ class Enrollment:
                            'python3', 'ca-certificates', 'openssh-client'], timeout=180, capture=False)
         require(self.dependencies_present(), 'UNSUPPORTED_DEPENDENCIES')
 
-    def verify_credentials(self, state):
+    def verify_credentials(self, state: EnrollmentState) -> None:
         token_info = self.files.inspect("/etc/sovagrid/agent.token")
         require(stat.S_IMODE(token_info.st_mode) == 0o640
                 and token_info.st_gid == state["accounts"]["sovagrid"]["gid"], "KEY_CONFLICT")
@@ -973,7 +1006,7 @@ class Enrollment:
                 and " ".join(stored[:2]) == key
                 and key == state.get("ssh_public_key") and fingerprint == state.get("ssh_key_fingerprint"), "KEY_CONFLICT")
 
-    def cleanup_keygen_scratch(self, state):
+    def cleanup_keygen_scratch(self, state: EnrollmentState) -> None:
         scratch = TARGET_STATE_DIR + "/keygen-" + state["identity"]["enrollment_id"]
         if scratch not in state.get("owned_directories", {}):
             return
@@ -994,7 +1027,7 @@ class Enrollment:
         state.pop("keygen_outputs", None)
         self.save_state("target", state)
 
-    def verify_installed_files(self, state):
+    def verify_installed_files(self, state: EnrollmentState) -> None:
         for path, expected in state["source_files"].items():
             require(digest(self.files.read(path, limit=32 * 1024**2)) == expected
                     and stat.S_IMODE(self.files.inspect(path).st_mode) == 0o644, "SOURCE_CHANGED")
@@ -1002,7 +1035,7 @@ class Enrollment:
             info = self.files.inspect(path, directory=True)
             require(stat.S_IMODE(info.st_mode) == mode, "OWNERSHIP_CONFLICT")
 
-    def finish_pending(self, side, state):
+    def finish_pending(self, side: str, state: EnrollmentState) -> None:
         for path, intent in list(state.get("pending_writes", {}).items()):
             raw = self.files.read(path, limit=32 * 1024**2, missing=True)
             require(raw is not None and digest(raw) == intent["new"], "STATE_CONFLICT")
@@ -1014,7 +1047,7 @@ class Enrollment:
             del state["pending_writes"][path]
             self.save_state(side, state)
 
-    def target_prepare(self, value):
+    def target_prepare(self, value: HelperRequest) -> HelperReply:
         self.platform()
         with self.locked("target"):
             self.check_cas("target", value["expected"])
@@ -1056,7 +1089,7 @@ class Enrollment:
                     data = self.files.read(destination, limit=32 * 1024**2)
                 else:
                     relative = SELF_NAME if destination == TARGET_HELPER else "sovagrid-agent/" + destination[len("/opt/sovagrid-agent/"):]
-                    data = self.files.read(source_root + "/" + relative, limit=32 * 1024**2)
+                    data = self.files.read(cast(str, source_root) + "/" + relative, limit=32 * 1024**2)
                 require(digest(data) == expected, "SOURCE_CHANGED")
                 parent = str(Path(destination).parent)
                 if not self.files.path(parent).exists():
@@ -1100,13 +1133,13 @@ class Enrollment:
                 self.owned_write("target", state, private, private_data, mode=0o600)
                 private_data = b""
                 self.owned_write("target", state, private + ".pub", public_data, mode=0o644)
-                state.update(ssh_public_key=key, ssh_key_fingerprint=fingerprint)
+                state.update({"ssh_public_key": key, "ssh_key_fingerprint": fingerprint})
                 self.save_state("target", state)
             self.cleanup_keygen_scratch(state)
             self.verify_credentials(state)
             return {"cas": self.cas("target"), "target": self.public_target(state)}
 
-    def services(self):
+    def services(self) -> dict[str, bool]:
         result = {}
         for key, unit in (("tunnel", "sovagrid-agent-tunnel.service"), ("agent", "sovagrid-agent.service")):
             code, _ = self.commands.run(["/usr/bin/systemctl", "is-active", "--quiet", unit], check=False)
@@ -1114,11 +1147,11 @@ class Enrollment:
         return result
 
     @staticmethod
-    def same_identity(state, value):
+    def same_identity(state: EnrollmentState, value: HelperRequest) -> None:
         require(all(state["identity"][key] == value[key] for key in ("request_id", "enrollment_id", "server_id")),
                 "STATE_CONFLICT")
 
-    def tls_ready(self, local_port, *, attempts=5):
+    def tls_ready(self, local_port: int | None, *, attempts: int = 5) -> bool:
         last = "TLS_UNAVAILABLE"
         for attempt in range(attempts):
             try:
@@ -1138,7 +1171,7 @@ class Enrollment:
                 time.sleep(0.2)
         raise Refuse(last)
 
-    def check_loaded_unit(self, unit, state):
+    def check_loaded_unit(self, unit: str, state: EnrollmentState) -> None:
         # systemd merges drop-ins from /run and vendor directories even when
         # our main file lives in /etc. Never start a foreign override as root.
         self.check_owned_files(state)
@@ -1153,14 +1186,14 @@ class Enrollment:
                 and values.get("User") == expected_user and values.get("Group") == expected_user
                 and values.get("LoadState") == "loaded", "OWNERSHIP_CONFLICT")
 
-    def target_transport(self, value):
+    def target_transport(self, value: HelperRequest) -> HelperReply:
         self.platform()
         with self.locked("target"):
             self.check_cas("target", value["expected"])
             state = self.target_state(value["request_id"], required=True)
             self.same_identity(state, value)
             self.verify_credentials(state)
-            transport = {key: value[key] for key in ("hub_host", "hub_port", "local_port", "hub_host_key", "hub_ca_pem")}
+            transport = cast("Transport", {key: value[key] for key in ("hub_host", "hub_port", "local_port", "hub_host_key", "hub_ca_pem")})
             require(state.get("transport") in (None, transport), "STATE_CONFLICT")
             current_services = self.services()
             if not current_services["tunnel"]:
@@ -1225,7 +1258,7 @@ class Enrollment:
                 self.save_state("target", state)
             return {"cas": self.cas("target"), "target": self.public_target(state), "services": self.services(), "tls_ready": True}
 
-    def target_registered(self, value, *, activate=False):
+    def target_registered(self, value: HelperRequest, *, activate: bool = False) -> HelperReply:
         with self.locked("target"):
             self.check_cas("target", value["expected"])
             state = self.target_state(value["request_id"], required=True)
@@ -1236,7 +1269,7 @@ class Enrollment:
             self.check_loaded_unit("sovagrid-agent-tunnel.service", state)
             self.tls_ready(state["local_port"], attempts=1)
             if activate:
-                require(value["registration"]["state"] == "active" and all(self.services().values()), "SERVICE_FAILED")
+                require(cast("Registration", value["registration"])["state"] == "active" and all(self.services().values()), "SERVICE_FAILED")
                 state["phase"] = "active"
                 self.save_state("target", state)
             else:
@@ -1247,14 +1280,14 @@ class Enrollment:
                 self.commands.run(["/usr/bin/systemctl", "enable", "--now", "sovagrid-agent.service"])
             return {"cas": self.cas("target"), "target": self.public_target(state), "services": self.services()}
 
-    def hub_state(self):
+    def hub_state(self) -> EnrollmentState | None:
         state = self.load_state("hub")
         if state is not None:
             require(state.get("kind") == "hub" and isinstance(state.get("enrollments"), dict)
                     and isinstance(state.get("accounts"), dict) and isinstance(state.get("owned_files"), dict), "STATE_CONFLICT")
         return state
 
-    def hub_group(self, state):
+    def hub_group(self, state: EnrollmentState) -> grp.struct_group:
         record = state.get("group")
         if record is None:
             try:
@@ -1271,7 +1304,7 @@ class Enrollment:
                     selected = candidate
                     break
             require(selected is not None, "OWNERSHIP_CONFLICT")
-            record = {"name": HUB_GROUP, "gid": selected}
+            record = {"name": HUB_GROUP, "gid": cast(int, selected)}
             state["group"] = record
             self.save_state("hub", state)
         require(record.get("name") == HUB_GROUP and integer(record.get("gid"), 64200, 64999), "STATE_CONFLICT")
@@ -1283,7 +1316,7 @@ class Enrollment:
         require(group.gr_gid == record["gid"] and not group.gr_mem, "OWNERSHIP_CONFLICT")
         return group
 
-    def effective(self, name):
+    def effective(self, name: str) -> dict[str, str]:
         require(isinstance(name, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", name), "SSH_POLICY_CONFLICT")
         _, raw = self.commands.run(["/usr/sbin/sshd", "-T", "-C",
                                     "user=" + name + ",addr=127.0.0.1,host=localhost,laddr=127.0.0.1,lport=22"])
@@ -1294,7 +1327,7 @@ class Enrollment:
                 result[parts[0]] = parts[1]
         return result
 
-    def enforce_tunnel_policy(self, name):
+    def enforce_tunnel_policy(self, name: str) -> dict[str, str]:
         actual = self.effective(name)
         expected = {"authenticationmethods": "publickey", "pubkeyauthentication": "yes",
                     "passwordauthentication": "no", "kbdinteractiveauthentication": "no",
@@ -1304,7 +1337,7 @@ class Enrollment:
                     "allowstreamlocalforwarding": "no", "allowagentforwarding": "no", "x11forwarding": "no",
                     "permittty": "no", "permittunnel": "no", "permituserrc": "no", "disableforwarding": "no"}
         require(all(actual.get(key) == value for key, value in expected.items()), "SSH_POLICY_CONFLICT")
-        def matches(pattern, value):
+        def matches(pattern: str, value: str) -> bool:
             require(not any(char in pattern for char in "[],!"), "SSH_POLICY_CONFLICT")
             expression = re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
             return re.fullmatch(expression, value) is not None
@@ -1323,14 +1356,14 @@ class Enrollment:
         require(not any(matches(part, HUB_GROUP) for part in denied_groups), "SSH_POLICY_CONFLICT")
         return actual
 
-    def ssh_service(self):
+    def ssh_service(self) -> str:
         for service in ('ssh.service', 'sshd.service'):
             code, loaded = self.commands.run(['/usr/bin/systemctl', 'show', '--property=LoadState', '--value', service], check=False)
             if code == 0 and loaded.strip() == b'loaded':
                 return service
         raise Refuse('SSH_RELOAD_FAILED')
 
-    def restore_policy(self, state, previous, service):
+    def restore_policy(self, state: EnrollmentState, previous: bytes | None, service: str) -> None:
         require(service in ('ssh.service', 'sshd.service'), 'SSH_RELOAD_FAILED')
         raw = self.files.read(POLICY_PATH, missing=True)
         require(raw == POLICY and state["owned_files"].get(POLICY_PATH) == digest(POLICY), "CLEANUP_REQUIRED")
@@ -1344,7 +1377,7 @@ class Enrollment:
         self.commands.run(["/usr/sbin/sshd", "-t"])
         self.commands.run(["/usr/bin/systemctl", "reload", service])
 
-    def hub_authorize(self, value):
+    def hub_authorize(self, value: HelperRequest) -> HelperReply:
         with self.locked("hub"):
             self.check_cas("hub", value["expected"])
             state = self.hub_state()
@@ -1357,7 +1390,7 @@ class Enrollment:
                 self.save_state("hub", state)
             eid, sid = value["enrollment_id"], value["server_id"]
             entry = state["enrollments"].get(eid)
-            proposed = {"enrollment_id": eid, "server_id": sid, "username": username(sid),
+            proposed: HubEnrollment = {"enrollment_id": eid, "server_id": sid, "username": username(sid),
                         "ssh_public_key": value["ssh_public_key"], "ssh_key_fingerprint": value["ssh_key_fingerprint"],
                         "revoked": False}
             if entry is not None:
@@ -1404,7 +1437,7 @@ class Enrollment:
             return {"cas": self.cas("hub"), "enrollment_id": eid, "server_id": sid,
                     "username": proposed["username"], "ssh_key_fingerprint": proposed["ssh_key_fingerprint"], "authorized": True}
 
-    def hub_status(self, value):
+    def hub_status(self, value: HelperRequest) -> HelperReply:
         state = self.hub_state()
         entry = state["enrollments"].get(value["enrollment_id"]) if state else None
         if entry is None:
@@ -1413,13 +1446,13 @@ class Enrollment:
         require(entry["server_id"] == value["server_id"], "STATE_CONFLICT")
         keypath = "/etc/ssh/sovagrid-tunnels/" + entry["username"]
         raw = self.files.read(keypath, missing=True)
-        authorized = (not entry["revoked"] and raw is not None and digest(raw) == state["owned_files"].get(keypath))
+        authorized = (not entry["revoked"] and raw is not None and digest(raw) == cast("EnrollmentState", state)["owned_files"].get(keypath))
         if authorized:
             self.enforce_tunnel_policy(entry["username"])
         return {"cas": self.cas("hub"), "enrollment_id": value["enrollment_id"], "server_id": value["server_id"],
                 "username": entry["username"], "ssh_key_fingerprint": entry["ssh_key_fingerprint"], "authorized": authorized}
 
-    def process_snapshot(self, uid):
+    def process_snapshot(self, uid: object) -> dict[int, tuple[int, str]]:
         require(integer(uid, 1, 2**31 - 1), "OWNERSHIP_CONFLICT")
         require(sys.platform == "linux", "UNSUPPORTED_PLATFORM")
         result = {}
@@ -1451,7 +1484,7 @@ class Enrollment:
                 continue
         return result
 
-    def reconcile_account(self, side, state, name):
+    def reconcile_account(self, side: str, state: EnrollmentState, name: str) -> pwd.struct_passwd | None:
         record = state["accounts"][name]
         exact(record, {"uid", "gid", "home", "comment"} | ({"requested_uid"} if side == "hub" else set()))
         if side == "target":
@@ -1485,7 +1518,7 @@ class Enrollment:
                 and set(os.getgrouplist(name, entry.pw_gid)) == {entry.pw_gid}, "OWNERSHIP_CONFLICT")
         if side == "hub":
             require(isinstance(state.get("group"), dict)
-                    and entry.pw_gid == state["group"].get("gid")
+                    and entry.pw_gid == cast("Group", state["group"]).get("gid")
                     and entry.pw_uid == record["requested_uid"], "OWNERSHIP_CONFLICT")
             group_name = HUB_GROUP
         else:
@@ -1499,12 +1532,12 @@ class Enrollment:
             # The durable intent predates useradd. Exact full operation nonce,
             # home, shell and primary group reconcile a lost useradd response;
             # a matching name by itself never grants cleanup ownership.
-            record.update(uid=entry.pw_uid, gid=entry.pw_gid)
+            record.update({"uid": entry.pw_uid, "gid": entry.pw_gid})
             self.save_state(side, state)
         require(entry.pw_uid == record["uid"] and entry.pw_gid == record["gid"], "OWNERSHIP_CONFLICT")
         return entry
 
-    def terminate_uid(self, name, record):
+    def terminate_uid(self, name: str, record: Account) -> None:
         try:
             entry = pwd.getpwnam(name)
         except KeyError:
@@ -1542,7 +1575,7 @@ class Enrollment:
                 time.sleep(0.05)
         require(not self.process_snapshot(entry.pw_uid), "CLEANUP_REQUIRED")
 
-    def remove_account(self, side, state, name):
+    def remove_account(self, side: str, state: EnrollmentState, name: str) -> None:
         record = state["accounts"][name]
         entry = self.reconcile_account(side, state, name)
         if entry is not None:
@@ -1561,7 +1594,7 @@ class Enrollment:
         state["accounts"].pop(name, None)
         self.save_state(side, state)
 
-    def check_owned_files(self, state):
+    def check_owned_files(self, state: EnrollmentState) -> None:
         for path, expected in state.get("owned_files", {}).items():
             raw = self.files.read(path, limit=32 * 1024**2, missing=True)
             require(raw is None or digest(raw) == expected, "OWNERSHIP_CONFLICT")
@@ -1574,7 +1607,7 @@ class Enrollment:
             require((digest(raw) if raw is not None else None) in (intent.get("old"), intent.get("new")),
                     "OWNERSHIP_CONFLICT")
 
-    def unlink_owned(self, side, state, path):
+    def unlink_owned(self, side: str, state: EnrollmentState, path: str) -> None:
         raw = self.files.read(path, limit=32 * 1024**2, missing=True)
         if raw is not None:
             expected = state.get("owned_files", {}).get(path)
@@ -1587,14 +1620,16 @@ class Enrollment:
         state.get("pending_writes", {}).pop(path, None)
         self.save_state(side, state)
 
-    def hub_revoke(self, value):
+    def hub_revoke(self, value: HelperRequest) -> HelperReply:
         with self.locked("hub"):
             self.check_cas("hub", value["expected"])
             state = self.hub_state()
             require(state is not None, "STATE_CONFLICT")
+            state = cast("EnrollmentState", state)
             entry = state["enrollments"].get(value["enrollment_id"])
             require(entry is not None and entry["server_id"] == value["server_id"]
                     and entry["ssh_key_fingerprint"] == value["ssh_key_fingerprint"], "STATE_CONFLICT")
+            entry = cast("HubEnrollment", entry)
             name = entry["username"]
             # Stop new authentication before killing the already-open channels.
             self.unlink_owned("hub", state, "/etc/ssh/sovagrid-tunnels/" + name)
@@ -1618,7 +1653,7 @@ class Enrollment:
             # users and all unrelated/root SSH sessions remain untouched.
             return {"revoked": True, "cleanup_required": False}
 
-    def target_remove(self, value):
+    def target_remove(self, value: HelperRequest) -> HelperReply:
         with self.locked("target"):
             self.check_cas("target", value["expected"])
             raw_state = self.load_state("target")
@@ -1649,13 +1684,11 @@ class Enrollment:
                     except OSError:
                         raise Refuse("CLEANUP_REQUIRED") from None
             self.commands.run(["/usr/bin/systemctl", "daemon-reload"])
-            state.update(removed=True, source_files={}, owned_files={}, file_metadata={}, owned_directories={}, pending_writes={},
-                         accounts={}, agent_token_sha256=None, ssh_public_key=None, ssh_key_fingerprint=None,
-                         phase="prepared", local_port=None, transport=None)
+            state.update({'removed': True, 'source_files': {}, 'owned_files': {}, 'file_metadata': {}, 'owned_directories': {}, 'pending_writes': {}, 'accounts': {}, 'agent_token_sha256': None, 'ssh_public_key': None, 'ssh_key_fingerprint': None, 'phase': "prepared", 'local_port': None, 'transport': None})
             self.save_state("target", state)
             return {"removed": True, "cleanup_required": False}
 
-    def target_features(self, action, value):
+    def target_features(self, action: str, value: HelperRequest) -> HelperReply:
         # Feature changes require a newly selected, fully verified staged
         # bundle. The old installed helper/runtime and its source map stay put.
         require(self.executable != TARGET_HELPER, "SOURCE_UNTRUSTED")
@@ -1668,14 +1701,16 @@ class Enrollment:
         path = source_root + "/" + relative
         raw = self.files.read(path, limit=256 * 1024)
         require(digest(raw) == expected, "SOURCE_CHANGED")
-        namespace = {"__name__": "sovagrid_agent_feature_helper", "__file__": path}
+        namespace: dict[str, object] = {"__name__": "sovagrid_agent_feature_helper", "__file__": path}
         exec(compile(raw, path, "exec"), namespace)
+        factory = cast("Callable[[Enrollment, str, BundleManifest, str], FeatureHelper]", namespace["FeatureManager"])
+        feature_error = cast("type[FeatureFailure]", namespace["FeatureError"])
         try:
-            return namespace["FeatureManager"](self, source_sha, manifest, source_root).dispatch(action, value)
-        except namespace["FeatureError"] as error:
+            return factory(self, source_sha, manifest, source_root).dispatch(action, value)
+        except feature_error as error:
             raise Refuse(error.code) from None
 
-    def dispatch(self, action, value):
+    def dispatch(self, action: str, value: object) -> HelperReply:
         value = validate_request(action, value)
         require(os.geteuid() == 0, "ROOT_REQUIRED")
         side = action.split("-", 1)[0]
@@ -1705,12 +1740,13 @@ class Enrollment:
         raise Refuse("INVALID_REQUEST")
 
 
-def tls_health(value):
+def tls_health(value: object) -> dict[str, bool]:
+    value = cast("HelperRequest", value)
     exact(value, {"protocol", "local_port"})
     require(value["protocol"] == 1 and type(value["protocol"]) is int and integer(value["local_port"], 1024, 65535))
     context = ssl.create_default_context(cafile="/etc/sovagrid/hub-ca.pem")
     class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
+        def redirect_request(self, *args: object, **kwargs: object) -> None:
             return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
                                          urllib.request.HTTPSHandler(context=context))
@@ -1727,16 +1763,17 @@ def tls_health(value):
         raise Refuse("TLS_VERIFY_FAILED") from None
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     argv = sys.argv[1:] if argv is None else argv
+    result: dict[str, object]
     try:
         require(len(argv) == 1 and argv[0] in ACTIONS | {"_tls-health"})
         raw = sys.stdin.buffer.read(MAX_RPC + 1)
         require(len(raw) <= MAX_RPC)
         value = json.loads(raw, object_pairs_hook=unique_object)
         if argv[0] == "_tls-health":
-            result = tls_health(value)
+            result = dict(tls_health(value))
         else:
             result = {"protocol": 1, "ok": True, **Enrollment().dispatch(argv[0], value)}
         encoded = encode(result)

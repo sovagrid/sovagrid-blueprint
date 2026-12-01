@@ -22,6 +22,15 @@ import stat
 import sys
 import tempfile
 import uuid
+from collections.abc import Callable
+from typing import TYPE_CHECKING, TypeGuard, cast
+
+if TYPE_CHECKING:
+    from deploy.remote_agent import Enrollment
+    from deploy.remote_agent_types import (AgentConfig, BundleManifest, DataDirectory,
+                                           DirectorySnapshot, EnrollmentState, FeatureState,
+                                           NativeFunction, ShellAccount)
+    from sovagrid_connect.enrollment_types import AgentFeatures, FeatureIdentity, HelperRequest, HelperReply
 
 STATE = "/var/lib/sovagrid-agent-enrollment/features.json"
 CONFIG = "/etc/sovagrid/agent.json"
@@ -53,7 +62,7 @@ else:
 
 
 class FeatureError(Exception):
-    def __init__(self, code):
+    def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
 
@@ -63,45 +72,48 @@ def need(value: object, code: str = 'OWNERSHIP_CONFLICT') -> None:
         raise FeatureError(code)
 
 
-def encode(value):
+def encode(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-def sha(value):
+def sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def canonical_id(value):
+def canonical_id(value: object) -> TypeGuard[str]:
     try:
         return isinstance(value, str) and str(uuid.UUID(value)) == value
     except (ValueError, AttributeError):
         return False
 
 
-def current_flags(config):
+def current_flags(config: AgentConfig) -> AgentFeatures:
     return {"commands": config["allow_remote_commands"], "terminal": config["allow_interactive_terminal"],
             "files": config["allow_file_manager"]}
 
 
-def flags(value, *, terminal_only=False):
+def flags(value: object, *, terminal_only: bool = False) -> AgentFeatures:
     need(isinstance(value, dict) and set(value) == FLAGS and all(type(item) is bool for item in value.values()), "STATE_CONFLICT")
+    value = cast("AgentFeatures", value)
     need(value["commands"] or (not value["files"] and (terminal_only or not value["terminal"])), "STATE_CONFLICT")
-    return dict(value)
+    return value.copy()
 
 
-def publish_directory(source, destination):
+def publish_directory(source: Path, destination: Path) -> None:
     """Publish the recorded inode without ever replacing a competing path."""
     library = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith("linux"):
-        rename = getattr(library, "renameat2", None)
+        rename = cast("NativeFunction | None", getattr(library, "renameat2", None))
         need(rename is not None, "STATE_CONFLICT")
+        rename = cast("NativeFunction", rename)
         rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
         rename.restype = ctypes.c_int
         result = rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
     elif sys.platform == "darwin":
         # Local filesystem fixtures use Darwin's equivalent RENAME_EXCL.
-        rename = getattr(library, "renamex_np", None)
+        rename = cast("NativeFunction | None", getattr(library, "renamex_np", None))
         need(rename is not None, "STATE_CONFLICT")
+        rename = cast("NativeFunction", rename)
         rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
         rename.restype = ctypes.c_int
         result = rename(os.fsencode(source), os.fsencode(destination), 4)
@@ -113,32 +125,37 @@ def publish_directory(source, destination):
 
 
 class FeatureManager:
-    def __init__(self, enrollment, source_sha, manifest, source_root):
+    def __init__(self, enrollment: Enrollment, source_sha: str, manifest: BundleManifest, source_root: str) -> None:
         self.e = enrollment
         self.f = enrollment.files
         self.source_sha = source_sha
         self.manifest = manifest
         self.source_root = source_root
-        self.core = self.state = self.agent = self.config = None
+        self.core: EnrollmentState | None = None
+        self.state: FeatureState | None = None
+        self.agent: pwd.struct_passwd | None = None
+        self.config: AgentConfig | None = None
         self.terminal_only = False
 
-    def run(self, argv, **options):
-        return self.e.commands.run(argv, timeout=options.pop("timeout", 20), limit=options.pop("limit", 8192), **options)
+    def run(self, argv: list[str], *, timeout: float = 20, limit: int = 8192,
+            check: bool = True, capture: bool = True) -> tuple[int, bytes]:
+        return self.e.commands.run(argv, timeout=timeout, limit=limit, check=check, capture=capture)
 
-    def save(self):
+    def save(self) -> None:
         raw = encode(self.state) + b"\n"
         need(len(raw) <= 131072, "STATE_CONFLICT")
         self.f.write(STATE, raw)
 
-    def load(self):
+    def load(self) -> FeatureManager:
         self.core = self.e.load_state("target")
         need(isinstance(self.core, dict) and self.core.get("kind") == "target"
              and self.core.get("phase") == "active" and not self.core.get("removed"), "STATE_CONFLICT")
+        assert self.core is not None
         identity = self.core.get("identity")
         need(isinstance(identity, dict) and set(identity) == {"request_id", "enrollment_id", "server_id"}
              and all(canonical_id(value) for value in identity.values()), "STATE_CONFLICT")
-        need(isinstance(self.core.get("agent_token_sha256"), str) and SHA.fullmatch(self.core["agent_token_sha256"]), "STATE_CONFLICT")
-        self.state = self.e.load_json(STATE, missing=True, limit=131072)
+        need(isinstance(self.core.get("agent_token_sha256"), str) and SHA.fullmatch(cast(str, self.core["agent_token_sha256"])), "STATE_CONFLICT")
+        self.state = cast("FeatureState | None", self.e.load_json(STATE, missing=True, limit=131072))
         if self.state is not None:
             need(type(self.state.get("protocol")) is int and self.state["protocol"] in (1, 2)
                  and self.state.get("kind") == "target-features" and self.state.get("identity") == self.identity()
@@ -153,13 +170,14 @@ class FeatureManager:
                 flags(self.state["pending_features"], terminal_only=self.terminal_only)
                 need(isinstance(self.state.get("config_base"), dict)
                      and isinstance(self.state.get("config_old_sha256"), str)
-                     and SHA.fullmatch(self.state["config_old_sha256"]), "STATE_CONFLICT")
+                     and SHA.fullmatch(cast(str, self.state["config_old_sha256"])), "STATE_CONFLICT")
         self.verify_runtime()
         try:
             self.agent = pwd.getpwnam("sovagrid")
         except KeyError:
             raise FeatureError("OWNERSHIP_CONFLICT") from None
-        account = self.core.get("accounts", {}).get("sovagrid", {})
+        account: dict[str, object] | object = self.core.get("accounts", {}).get("sovagrid", {})
+        account = cast(dict[str, object], account)
         need(self.agent.pw_uid != 0 and self.agent.pw_gid != 0 and self.agent.pw_uid != SHELL_UID and self.agent.pw_gid != SHELL_UID
              and account.get("uid") == self.agent.pw_uid and account.get("gid") == self.agent.pw_gid
              and account.get("comment") == self.agent.pw_gecos and account.get("home") == self.agent.pw_dir
@@ -181,10 +199,12 @@ class FeatureManager:
         self.verify_artifacts()
         return self
 
-    def identity(self):
-        return {**self.core["identity"], "agent_token_sha256": self.core["agent_token_sha256"]}
+    def identity(self) -> FeatureIdentity:
+        assert self.core is not None
+        return {**self.core["identity"], "agent_token_sha256": cast(str, self.core["agent_token_sha256"])}
 
-    def verify_runtime(self):
+    def verify_runtime(self) -> None:
+        assert self.core is not None
         raw = self.f.read(MANIFEST, limit=524288)
         need(sha(raw) == self.core.get("source_manifest_sha256"), "SOURCE_CHANGED")
         try:
@@ -203,7 +223,8 @@ class FeatureManager:
         if self.terminal_only:
             need(SOURCE_PREFIX + "sovagrid_agent/terminal_policy.py" in wanted, "AGENT_UPDATE_REQUIRED")
 
-    def validate_config(self, config):
+    def validate_config(self, config: AgentConfig) -> None:
+        assert self.core is not None
         fields = {"hub_url", "server_id", "token_file", "ca_file", "interval_seconds", "allow_remote_commands",
                   "allow_interactive_terminal", "allow_file_manager", "allow_systemd_journal", "journal_units", "file_roots"}
         valid_fields = (fields, fields | {"terminal_permission_mode"}) if self.terminal_only else (fields,)
@@ -218,25 +239,26 @@ class FeatureManager:
         flags(current_flags(config), terminal_only=mode == "explicit")
         need(not config["allow_file_manager"] or config["file_roots"] == {"workspace": WORKSPACE}, "STATE_CONFLICT")
 
-    def desired_config(self, desired):
+    def desired_config(self, desired: AgentFeatures) -> AgentConfig:
         base = self.state["config_base"] if self.state and self.state["phase"] == "applying" else self.config
-        result = dict(base)
+        result = cast("AgentConfig", dict(cast("AgentConfig", base)))
         if self.terminal_only:
-            result.update(allow_interactive_terminal=desired["terminal"], terminal_permission_mode="explicit")
+            result.update({'allow_interactive_terminal': desired["terminal"], 'terminal_permission_mode': "explicit"})
             return result
-        result.update(allow_remote_commands=desired["commands"], allow_interactive_terminal=desired["terminal"],
-                      allow_file_manager=desired["files"])
+        result.update({'allow_remote_commands': desired["commands"], 'allow_interactive_terminal': desired["terminal"], 'allow_file_manager': desired["files"]})
         if desired["files"]:
             result["file_roots"] = {"workspace": WORKSPACE}
         return result
 
-    def verify_core_owned(self):
+    def verify_core_owned(self) -> None:
+        assert self.core is not None
         for path, expected in self.core.get("owned_files", {}).items():
             raw = self.f.read(path, limit=33554432)
-            allowed = {expected}
+            allowed: set[str | None] = {expected}
             pending = self.core.get("pending_writes", {}).get(path)
             if pending is not None:
                 need(path == CONFIG and self.state is not None and self.state["phase"] == "applying", "STATE_CONFLICT")
+                assert self.state is not None
                 desired = flags(self.state["pending_features"], terminal_only=self.terminal_only)
                 need(pending.get("new") == sha(encode(self.desired_config(desired)) + b"\n")
                      and pending.get("old") == self.state["config_old_sha256"], "STATE_CONFLICT")
@@ -247,7 +269,8 @@ class FeatureManager:
             need(metadata == {"mode": stat.S_IMODE(info.st_mode), "gid": info.st_gid}, "OWNERSHIP_CONFLICT")
         need(set(self.core.get("pending_writes", {})) <= {CONFIG}, "STATE_CONFLICT")
 
-    def account_snapshot(self, *, allow_removed=False):
+    def account_snapshot(self, *, allow_removed: bool = False) -> dict[str, object] | None:
+        assert self.core is not None
         record = self.state.get("shell_account") if self.state else None
         try:
             entry = pwd.getpwnam(SHELL_NAME)
@@ -260,6 +283,7 @@ class FeatureManager:
         if record is None:
             need(entry is None and group is None, "OWNERSHIP_CONFLICT")
             return None
+        assert self.state is not None
         need(record.get("uid") == SHELL_UID and record.get("gid") == SHELL_UID
              and record.get("comment") == "sovagrid-features-" + self.core["identity"]["enrollment_id"], "STATE_CONFLICT")
         if group is not None:
@@ -278,12 +302,12 @@ class FeatureManager:
                                                     "comment": entry.pw_gecos, "groups": sorted(os.getgrouplist(SHELL_NAME, entry.pw_gid)),
                                                     "login_policy": login_policy}}
 
-    def nonlogin_home(self):
+    def nonlogin_home(self) -> None:
         # A runtime PTY HOME is writable; passwd HOME must never point there.
         # An existing /nonexistent must remain root-owned and nonwritable.
         self.f.inspect(SHELL_LOGIN_HOME, directory=True, missing=True)
 
-    def shell_login_policy(self):
+    def shell_login_policy(self) -> dict[str, bool | int]:
         code, raw = self.run(["/usr/bin/getent", "shadow", SHELL_NAME], check=False, limit=4096)
         try:
             lines = raw.decode("ascii").splitlines()
@@ -296,7 +320,8 @@ class FeatureManager:
              and fields[1] == "*NP*" and fields[7] == str(SHELL_EXPIRY_DAY), "OWNERSHIP_CONFLICT")
         return {"password_disabled": True, "expiry_day": SHELL_EXPIRY_DAY}
 
-    def directory_snapshot(self, path, record):
+    def directory_snapshot(self, path: str, record: DataDirectory) -> DirectorySnapshot:
+        assert self.agent is not None and self.state is not None
         need(path in (WORKSPACE, SHELL_HOME) and isinstance(record, dict)
              and set(record) == {"uid", "gid", "mode", "ready", "publication"}
              and type(record.get("uid")) is int and type(record.get("gid")) is int and record.get("mode") == 0o700
@@ -333,7 +358,7 @@ class FeatureManager:
         return {"uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode), "dev": info.st_dev,
                 "ino": info.st_ino, "location": location}
 
-    def verify_artifacts(self):
+    def verify_artifacts(self) -> None:
         owned = self.state["owned_files"] if self.state else {}
         pending = self.state["pending_writes"] if self.state else {}
         need(set(owned) | set(pending) <= {"/etc/systemd/system/" + unit for unit in UNITS}, "STATE_CONFLICT")
@@ -346,6 +371,7 @@ class FeatureManager:
             allowed = {owned.get(path)}
             if path in pending:
                 intent = pending[path]
+                assert self.state is not None
                 need(self.state["phase"] == "applying" and set(intent) == {"old", "new"}, "STATE_CONFLICT")
                 allowed |= {intent["old"], intent["new"]}
             need((sha(raw) if raw is not None else None) in allowed, "OWNERSHIP_CONFLICT")
@@ -361,7 +387,7 @@ class FeatureManager:
             else:
                 self.directory_snapshot(path, directories[path])
 
-    def unit_policy(self, unit, *, optional=False):
+    def unit_policy(self, unit: str, *, optional: bool = False) -> dict[str, str]:
         code, raw = self.run(["/usr/bin/systemctl", "show", unit,
                              "--property=FragmentPath,DropInPaths,User,Group,LoadState,UnitFileState"], check=False)
         values = dict(line.split("=", 1) for line in raw.decode("utf-8").splitlines() if "=" in line)
@@ -376,7 +402,7 @@ class FeatureManager:
             need(values.get("User") == user and values.get("Group") == user, "OWNERSHIP_CONFLICT")
         return values
 
-    def services(self):
+    def services(self) -> dict[str, bool]:
         base = self.e.services()
         states = []
         for unit in UNITS:
@@ -387,10 +413,11 @@ class FeatureManager:
         # Successful enable separately requires both components to be active.
         return {**base, "terminal": any(states)}
 
-    def terminal_ready(self, desired):
+    def terminal_ready(self, desired: bool) -> bool:
         return self._terminal_states == (desired, desired)
 
-    def socket_snapshot(self):
+    def socket_snapshot(self) -> dict[str, object] | None:
+        assert self.agent is not None
         try:
             info = self.f.path(SOCKET).lstat()
         except FileNotFoundError:
@@ -405,9 +432,10 @@ class FeatureManager:
                 "directory": {"uid": directory.st_uid, "gid": directory.st_gid, "mode": stat.S_IMODE(directory.st_mode),
                               "dev": directory.st_dev, "ino": directory.st_ino}}
 
-    def snapshot(self):
+    def snapshot(self) -> HelperReply:
         self.e.platform()
         self.load()
+        assert self.config is not None
         base = self.e.cas("target")
         policies = {unit: self.unit_policy(unit, optional=unit in UNITS)
                     for unit in ("sovagrid-agent.service", "sovagrid-agent-tunnel.service", *UNITS)}
@@ -424,11 +452,12 @@ class FeatureManager:
                     "state_sha256": sha(encode({"base": base, "features": self.state, "units": unit_files,
                                                 "data": data, "account": self.account_snapshot(), "socket": self.socket_snapshot()}))}
         mode = {"terminal_mode": self.config.get("terminal_permission_mode", "legacy")} if self.terminal_only else {}
-        return {**mode, "identity": self.identity(), "current": current_flags(self.config), "expected": expected,
+        return cast("HelperReply", {**mode, "identity": self.identity(), "current": current_flags(self.config), "expected": expected,
                 "source_manifest_sha256": self.source_sha, "recovery_required": self.state is not None and self.state["phase"] == "applying",
-                "pending_features": self.state.get("pending_features") if self.state else None, "services": self.services()}
+                "pending_features": self.state.get("pending_features") if self.state else None, "services": self.services()})
 
-    def write_unit(self, unit):
+    def write_unit(self, unit: str) -> None:
+        assert self.state is not None
         path = "/etc/systemd/system/" + unit
         relative = SOURCE_PREFIX + "deploy/" + unit
         raw = self.f.read(self.source_root + "/" + relative, limit=32768)
@@ -449,24 +478,27 @@ class FeatureManager:
         del pending[path]
         self.save()
 
-    def shell_available(self):
+    def shell_available(self) -> None:
         self.nonlogin_home()
-        for lookup, key in ((pwd.getpwnam, SHELL_NAME), (grp.getgrnam, SHELL_NAME),
-                            (pwd.getpwuid, SHELL_UID), (grp.getgrgid, SHELL_UID)):
+        lookups: tuple[Callable[[], object], ...] = (
+            lambda: pwd.getpwnam(SHELL_NAME), lambda: grp.getgrnam(SHELL_NAME),
+            lambda: pwd.getpwuid(SHELL_UID), lambda: grp.getgrgid(SHELL_UID))
+        for lookup in lookups:
             try:
-                lookup(key)
+                lookup()
             except KeyError:
                 pass
             else:
                 raise FeatureError("OWNERSHIP_CONFLICT")
 
-    def ensure_shell(self):
+    def ensure_shell(self) -> None:
+        assert self.state is not None and self.core is not None
         if self.state.get("shell_account") is None:
             self.shell_available()
             self.state["shell_account"] = {"uid": SHELL_UID, "gid": SHELL_UID,
                 "comment": "sovagrid-features-" + self.core["identity"]["enrollment_id"], "group_started": False, "user_started": False}
             self.save()
-        record = self.state["shell_account"]
+        record = cast("ShellAccount", self.state["shell_account"])
         try:
             grp.getgrnam(SHELL_NAME)
         except KeyError:
@@ -490,7 +522,8 @@ class FeatureManager:
         # by dropping UID/GID directly; the probe never reads token bytes.
         self.run(["/usr/bin/python3", "-I", "-B", "-c", TOKEN_DENIAL_PROBE], capture=False)
 
-    def ensure_data(self, path, uid, gid):
+    def ensure_data(self, path: str, uid: int, gid: int) -> None:
+        assert self.state is not None
         records = self.state["data_directories"]
         if path not in records:
             need(not self.f.path(path).exists() and not self.f.path(path).is_symlink(), "OWNERSHIP_CONFLICT")
@@ -533,31 +566,32 @@ class FeatureManager:
         self.save()
         self.directory_snapshot(path, record)
 
-    def sync_parent(self, path):
+    def sync_parent(self, path: str) -> None:
         fd = os.open(self.f.path(str(Path(path).parent)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
 
-    def socket_boundary(self):
+    def socket_boundary(self) -> None:
         need(self.socket_snapshot() is not None, "SERVICE_FAILED")
 
-    def reviewed_desired(self, before, features):
+    def reviewed_desired(self, before: HelperReply, features: object) -> AgentFeatures:
         desired = flags(features, terminal_only=self.terminal_only)
         if self.terminal_only:
             need(all(desired[key] == before["current"][key] for key in ("commands", "files")), "STATE_CONFLICT")
         return desired
 
-    def change_required(self, before, desired):
+    def change_required(self, before: HelperReply, desired: AgentFeatures) -> bool:
         return (before["current"] != desired or before["recovery_required"] or not before["services"]["agent"]
                 or not self.terminal_ready(desired["terminal"])
                 or self.terminal_only and (before["terminal_mode"] != "explicit" or
                                            (self.socket_snapshot() is not None) != desired["terminal"]))
 
-    def apply(self, value):
+    def apply(self, value: HelperRequest) -> HelperReply:
         with self.e.locked("target"):
             before = self.snapshot()
+            assert self.core is not None and self.config is not None and self.agent is not None
             need(before["expected"] == value["expected"], "STALE_PREVIEW")
             need(value["server_id"] == before["identity"]["server_id"]
                  and value["enrollment_id"] == before["identity"]["enrollment_id"]
@@ -572,10 +606,9 @@ class FeatureManager:
                 if self.state is None:
                     self.state = {"protocol": 1, "kind": "target-features", "identity": self.identity(),
                                   "owned_files": {}, "pending_writes": {}, "data_directories": {}, "shell_account": None}
-                self.state.update(protocol=2 if self.terminal_only else 1,
-                                  phase="applying", pending_features=desired, config_base=dict(self.config),
-                                  config_old_sha256=sha(self.f.read(CONFIG, limit=32768)))
+                self.state.update({'protocol': 2 if self.terminal_only else 1, 'phase': "applying", 'pending_features': desired, 'config_base': self.config.copy(), 'config_old_sha256': sha(self.f.read(CONFIG, limit=32768))})
                 self.save()
+            assert self.state is not None
             if desired["terminal"]:
                 self.ensure_shell()
                 for unit in UNITS:
@@ -600,12 +633,12 @@ class FeatureManager:
             services = self.services()
             need(services["agent"] and services["tunnel"] and self.terminal_ready(desired["terminal"]), "SERVICE_FAILED")
             self.e.tls_ready(self.core["local_port"], attempts=1)
-            self.state.update(phase="ready", pending_features=None, config_base=None, config_old_sha256=None)
+            self.state.update({'phase': "ready", 'pending_features': None, 'config_base': None, 'config_old_sha256': None})
             self.save()
             after = self.snapshot()
             return {**after, "desired": desired, "changed": True, "applied": True}
 
-    def dispatch(self, action, value):
+    def dispatch(self, action: str, value: HelperRequest) -> HelperReply:
         self.terminal_only = value.get("permission") == "terminal"
         if action == "target-features-apply":
             return self.apply(value)
