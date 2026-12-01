@@ -18,6 +18,14 @@ import re
 from pathlib import Path
 import stat
 import subprocess
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from deploy.vpn_source_install import Installer
+    from deploy.vpn_source_types import (ActiveSourceState, EncodedFile, MaintenanceSnapshot,
+        MaintenanceState, MaintenanceUnit, PendingSourceState, ProtectedFile, SourceRecovery,
+        SourceState, SourceHashKey)
 
 JOURNAL = "/var/lib/sovagrid/vpn-source/maintenance.json"
 BLOCKER = "/var/lib/sovagrid/vpn-source/maintenance.blocked"
@@ -69,26 +77,26 @@ STOP_ORDER = ("sovagrid-vpn-status.timer", "sovagrid-amnezia-control.socket",
               "sovagrid-vpn-control.service", "sovagrid-vpn-status.service")
 
 
-def canonical(value):
+def canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def sha(raw):
+def sha(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
 class Maintenance:
-    def __init__(self, installer, refuse):
+    def __init__(self, installer: Installer, refuse: type[Exception]) -> None:
         self.i, self.Refuse = installer, refuse
 
-    def need(self, condition, code="STATE_CONFLICT"):
+    def need(self, condition: object, code: str = "STATE_CONFLICT") -> None:
         if not condition:
             raise self.Refuse(code)
 
-    def exists(self):
+    def exists(self) -> bool:
         return os.path.lexists(self.i.at(JOURNAL))
 
-    def command(self, *args, timeout=30):
+    def command(self, *args: str, timeout: int = 30) -> bytes:
         try:
             result = self.i.run(list(args), check=False, capture_output=True, timeout=timeout,
                 env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C",
@@ -99,7 +107,7 @@ class Maintenance:
                   len(result.stderr) <= 65536, "OPERATION_FAILED")
         return result.stdout
 
-    def unit(self, name):
+    def unit(self, name: str) -> MaintenanceUnit:
         self.need(name in UNIT_ORDER)
         raw = self.command("/usr/bin/systemctl", "show", name, "--no-pager",
             "--property=ActiveState,UnitFileState,LoadState,FragmentPath,DropInPaths")
@@ -117,10 +125,10 @@ class Maintenance:
             fields["UnitFileState"] in ("enabled", "disabled", "static"), "CONTROL_ACTIVE")
         return {"active": fields["ActiveState"] == "active", "enablement": fields["UnitFileState"]}
 
-    def protected(self):
+    def protected(self) -> str:
         # Only hashes enter the journal. Private keys, profiles and peer tables
         # stay in their original files and are never copied into an RPC reply.
-        result = {}
+        result: dict[str, ProtectedFile] = {}
         ignored = set(LOCKS) | {WG_MARKER}
         for absolute in DATA_ROOTS:
             if self.i._inspect(absolute, directory=True, absent=True) is None:
@@ -166,12 +174,13 @@ class Maintenance:
                                 "uid": info.st_uid, "gid": info.st_gid}
         return sha(canonical(result))
 
-    def inspect(self, previous, source):
+    def inspect(self, previous: SourceState | None, source: dict[str, bytes]) -> MaintenanceSnapshot | None:
         self.need(not self.exists(), "RECOVERY_REQUIRED")
         self.need(previous is not None and previous["phase"] == "active")
+        previous = cast("ActiveSourceState", previous)
         for absolute in PENDING:
             self.need(not os.path.lexists(self.i.at(absolute)), "RECOVERY_REQUIRED")
-        families = []
+        families: list[tuple[str, str, int]] = []
         for family in (AMNEZIA, WIREGUARD):
             present = [os.path.lexists(self.i.at(absolute)) for _, absolute, _ in family]
             if any(present):
@@ -189,7 +198,9 @@ class Maintenance:
         self.need(not armed or all(item in families for item in AMNEZIA), "CONTROL_ACTIVE")
         if not families and not provisioned:
             return None
-        old_files, new_files, units = {}, {}, {}
+        old_files: dict[str, EncodedFile] = {}
+        new_files: dict[str, EncodedFile] = {}
+        units: dict[str, MaintenanceUnit] = {}
         for name, absolute, mode in families:
             raw = self.i._read(absolute, limit=262144)
             self.need(stat.S_IMODE(self.i._inspect(absolute).st_mode) == mode and
@@ -197,11 +208,12 @@ class Maintenance:
             candidate = source.get("deploy/" + name)
             self.need(type(candidate) is bytes and len(candidate) <= 262144, "SOURCE_UNTRUSTED")
             old_files[absolute] = {"data": base64.b64encode(raw).decode(), "mode": mode}
-            new_files[absolute] = {"data": base64.b64encode(candidate).decode(), "mode": mode}
+            new_files[absolute] = {"data": base64.b64encode(cast(bytes, candidate)).decode(), "mode": mode}
             if absolute.startswith("/etc/systemd/system/"):
                 units[Path(absolute).name] = self.unit(Path(absolute).name)
         # A running oneshot inventory cannot be captured as a persistent state.
-        self.need(not units.get("sovagrid-vpn-status.service", {}).get("active"), "BUSY")
+        inventory_unit = units.get("sovagrid-vpn-status.service")
+        self.need(inventory_unit is None or not inventory_unit["active"], "BUSY")
         if any(item in families for item in WIREGUARD):
             raw = self.i._read(WG_MARKER, limit=8192, private=True)
             try:
@@ -229,12 +241,12 @@ class Maintenance:
             exists = self.i._inspect(absolute, directory=True, absent=True) is not None
             self.need(not exists or not list(self.i.at(absolute).iterdir()), "CONTROL_ACTIVE")
             dropin_dirs[name] = exists
-        snapshot = {"old_files": old_files, "new_files": new_files,
+        snapshot: MaintenanceSnapshot = {"old_files": old_files, "new_files": new_files,
                     "units": units, "dropin_dirs": dropin_dirs, "protected_sha256": self.protected()}
         return snapshot
 
     @contextmanager
-    def locks(self):
+    def locks(self) -> Iterator[None]:
         descriptors = []
         try:
             for absolute in LOCKS:
@@ -259,7 +271,7 @@ class Maintenance:
             for fd in reversed(descriptors):
                 os.close(fd)
 
-    def save(self, value, phase=None):
+    def save(self, value: MaintenanceState, phase: str | None = None) -> MaintenanceState:
         if phase is not None:
             value = {**value, "phase": phase}
         raw = canonical(value)
@@ -268,7 +280,7 @@ class Maintenance:
         self.i.checkpoint("maintenance:" + value["phase"])
         return value
 
-    def read(self):
+    def read(self) -> MaintenanceState:
         raw = self.i._read(JOURNAL, limit=MAX_JOURNAL, private=True)
         try:
             value = json.loads(raw)
@@ -296,9 +308,9 @@ class Maintenance:
                           and type(state["active"]) is bool and state["enablement"] in ("enabled", "disabled", "static"))
         except (ValueError, TypeError, KeyError, StopIteration, UnicodeError):
             raise self.Refuse("STATE_CONFLICT") from None
-        return value
+        return cast("MaintenanceState", value)
 
-    def decode(self, item):
+    def decode(self, item: EncodedFile) -> bytes:
         try:
             raw = base64.b64decode(item["data"], validate=True)
         except (ValueError, TypeError):
@@ -306,17 +318,17 @@ class Maintenance:
         self.need(base64.b64encode(raw).decode() == item["data"])
         return raw
 
-    def check_files(self, snapshot):
+    def check_files(self, snapshot: MaintenanceSnapshot) -> None:
         self.check_barriers(snapshot)
         for absolute, old in snapshot["old_files"].items():
             current = self.i._read(absolute, limit=262144)
             self.need(stat.S_IMODE(self.i._inspect(absolute).st_mode) == old["mode"] and
                 current in (self.decode(old), self.decode(snapshot["new_files"][absolute])), "STATE_CONFLICT")
         self.need(self.protected() == snapshot["protected_sha256"], "STATE_CONFLICT")
-        for name, old in snapshot["units"].items():
-            self.need(self.unit(name)["enablement"] == old["enablement"], "STATE_CONFLICT")
+        for name, old_unit in snapshot["units"].items():
+            self.need(self.unit(name)["enablement"] == old_unit["enablement"], "STATE_CONFLICT")
 
-    def check_barriers(self, snapshot):
+    def check_barriers(self, snapshot: MaintenanceSnapshot) -> None:
         if os.path.lexists(self.i.at(BLOCKER)):
             self.need(self.i._read(BLOCKER, private=True) == BLOCKER_BYTES)
         for name, existed in snapshot["dropin_dirs"].items():
@@ -340,7 +352,7 @@ class Maintenance:
                 self.need(stat.S_IMODE(self.i._inspect(absolute).st_mode) == 0o644 and
                           self.i._read(absolute, limit=4096) == GUARD_BYTES)
 
-    def barriers(self, snapshot):
+    def barriers(self, snapshot: MaintenanceSnapshot) -> None:
         self.check_barriers(snapshot)
         self.i._write(BLOCKER, BLOCKER_BYTES)
         for name in snapshot["units"]:
@@ -351,13 +363,13 @@ class Maintenance:
         if snapshot["units"]:
             self.command("/usr/bin/systemctl", "daemon-reload")
 
-    def unblock(self):
+    def unblock(self) -> None:
         if os.path.lexists(self.i.at(BLOCKER)):
             self.need(self.i._read(BLOCKER, private=True) == BLOCKER_BYTES)
             self.i.at(BLOCKER).unlink()
             self.i._fsync_dir(str(Path(BLOCKER).parent))
 
-    def remove_barriers(self, snapshot):
+    def remove_barriers(self, snapshot: MaintenanceSnapshot) -> None:
         self.check_barriers(snapshot)
         self.unblock()
         for name, existed in snapshot["dropin_dirs"].items():
@@ -377,14 +389,14 @@ class Maintenance:
         if snapshot["units"]:
             self.command("/usr/bin/systemctl", "daemon-reload")
 
-    def stop(self, snapshot):
+    def stop(self, snapshot: MaintenanceSnapshot) -> None:
         for name in STOP_ORDER:
             if name in snapshot["units"]:
                 self.command("/usr/bin/systemctl", "stop", name)
         for name in snapshot["units"]:
             self.need(not self.unit(name)["active"], "OPERATION_FAILED")
 
-    def install_files(self, value):
+    def install_files(self, value: MaintenanceState) -> MaintenanceState:
         snapshot = value["snapshot"]
         self.check_files(snapshot)
         for absolute, item in snapshot["new_files"].items():
@@ -392,7 +404,7 @@ class Maintenance:
             self.i.checkpoint("maintenance:file:" + Path(absolute).name)
         return self.save(value, "files_switched")
 
-    def restart(self, snapshot):
+    def restart(self, snapshot: MaintenanceSnapshot) -> None:
         units = snapshot["units"]
         if units:
             self.command("/usr/bin/systemd-analyze", "verify", *(
@@ -406,7 +418,8 @@ class Maintenance:
         self.unblock()
         self.i.checkpoint("maintenance:unblocked")
         for name in UNIT_ORDER:
-            if units.get(name, {}).get("active"):
+            selected_unit = units.get(name)
+            if selected_unit is not None and selected_unit["active"]:
                 self.command("/usr/bin/systemctl", "start", name)
         for name, old in units.items():
             current = self.unit(name)
@@ -414,16 +427,19 @@ class Maintenance:
                       (not old["active"] or current["active"]), "OPERATION_FAILED")
         self.need(self.protected() == snapshot["protected_sha256"], "STATE_CONFLICT")
 
-    def remove(self):
+    def remove(self) -> None:
         self.i._inspect(JOURNAL, private=True)
         self.i.at(JOURNAL).unlink()
         self.i._fsync_dir(str(Path(JOURNAL).parent))
 
-    def check_source_transaction(self, pending):
+    def check_source_transaction(self, pending: PendingSourceState) -> None:
         previous = pending["previous"]
         self.need(previous is not None)
-        for absolute, key in (("/opt/sovagrid-src/sovagrid-vpn", "source_files"),
-                              ("/opt/sovagrid-vpn/sovagrid_vpn", "package_files")):
+        previous = cast("ActiveSourceState", previous)
+        components: tuple[tuple[str, SourceHashKey], ...] = (
+            ("/opt/sovagrid-src/sovagrid-vpn", "source_files"),
+            ("/opt/sovagrid-vpn/sovagrid_vpn", "package_files"))
+        for absolute, key in components:
             if os.path.lexists(self.i.at(absolute)):
                 self.need(self.i._tree(absolute) in (pending[key], previous[key]))
         stage = pending["stage"]
@@ -453,7 +469,7 @@ class Maintenance:
                     self.need(stat.S_IMODE(self.i._inspect(absolute).st_mode) == 0o644 and
                               any(Path(key).parent == part.parent for key in candidates))
 
-    def rollback(self, value):
+    def rollback(self, value: MaintenanceState) -> None:
         snapshot = value["snapshot"]
         self.check_files(snapshot)  # Refuse every external edit before touching a unit.
         self.check_source_transaction(value["pending"])
@@ -466,7 +482,7 @@ class Maintenance:
         self.remove_barriers(snapshot)
         self.remove()
 
-    def cleanup_committed(self, value):
+    def cleanup_committed(self, value: MaintenanceState) -> None:
         snap = value["snapshot"]
         self.check_files(snap)
         for absolute, item in snap["new_files"].items():
@@ -479,17 +495,19 @@ class Maintenance:
         stage = value["pending"]["stage"]
         if os.path.lexists(self.i.at(stage)):
             self.need({item.name for item in self.i.at(stage).iterdir()} <= {"old_source", "old_package"})
-            for name, key in (("old_source", "source_files"), ("old_package", "package_files")):
+            components: tuple[tuple[str, SourceHashKey], ...] = (
+                ("old_source", "source_files"), ("old_package", "package_files"))
+            for name, key in components:
                 if os.path.lexists(self.i.at(stage + "/" + name)):
                     actual = self.i._tree(stage + "/" + name)
-                    expected = value["pending"]["previous"][key]
+                    expected = cast("ActiveSourceState", value["pending"]["previous"])[key]
                     self.need(set(actual) <= set(expected) and all(expected[part] == item for part, item in actual.items()))
             self.i._remove_stage(stage)
-        self.i._save_state({**state, "garbage_stage": None})
+        self.i._save_state({**cast("ActiveSourceState", state), "garbage_stage": None})
         self.remove_barriers(snap)
         self.remove()
 
-    def recover(self):
+    def recover(self) -> SourceRecovery:
         value = self.read()
         with self.locks():
             if value["phase"] == "committed":

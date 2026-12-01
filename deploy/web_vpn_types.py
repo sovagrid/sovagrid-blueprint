@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TypedDict
 
 from sovagrid_connect.enrollment_types import StageDescriptor
+from deploy.vpn_source_types import SourceExpected as SourceExpected
 
 
 class TargetIdentityFields(TypedDict):
@@ -24,13 +25,6 @@ class SourceStageRecord(TypedDict):
     protocol: int
     identity: TargetIdentity
     stage: StageDescriptor
-
-
-class SourceExpected(TypedDict):
-    source_manifest_sha256: str
-    candidate_sha256: str
-    installed_sha256: str
-    state_sha256: str
 
 
 class EnteredTargetFields(TypedDict, total=False):

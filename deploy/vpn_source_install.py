@@ -26,6 +26,17 @@ import stat
 import sys
 import subprocess
 import uuid
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
+
+if TYPE_CHECKING:
+    from importlib.abc import Loader
+    from importlib.machinery import ModuleSpec
+    from deploy.remote_agent_types import BundleManifest
+    from deploy.vpn_source_maintenance import Maintenance
+    from deploy.vpn_source_types import (ActiveSourceState, BinaryRunner, MaintenanceSnapshot,
+        MaintenanceState, PendingSourceState, SourceApplied, SourceExpected, SourcePreview,
+        SourceRecovery, SourceState, SourceHashKey)
 
 
 # RPC invokes this helper with Python -I, which ignores the environment's
@@ -51,12 +62,12 @@ ZERO_SHA = "0" * 64
 
 
 class Refuse(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
 
 
-def need(condition: bool, code: str = "SOURCE_UNTRUSTED") -> None:
+def need(condition: object, code: str = "SOURCE_UNTRUSTED") -> None:
     if not condition:
         raise Refuse(code)
 
@@ -70,7 +81,7 @@ def digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def unique_object(pairs):
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         need(key not in result, "STATE_CONFLICT")
@@ -80,35 +91,37 @@ def unique_object(pairs):
 
 def valid_hashes(value: object) -> dict[str, str]:
     need(type(value) is dict and 1 <= len(value) <= MAX_FILES, "STATE_CONFLICT")
+    value = cast(dict[object, object], value)
     for name, expected in value.items():
         need(type(name) is str and 1 <= len(name) <= 255 and
              all(part not in ("", ".", "..") and NAME.fullmatch(part)
                  for part in name.split("/")) and
              type(expected) is str and SHA.fullmatch(expected) is not None,
              "STATE_CONFLICT")
-    return value
+    return cast(dict[str, str], value)
 
 
 class Installer:
     """Fixed-path target transaction; root/owner injection is for isolated tests."""
 
     def __init__(self, *, root: Path = Path("/"), owner: int = 0,
-                 run=subprocess.run, checkpoint=lambda _phase: None):
+                 run: BinaryRunner = subprocess.run, checkpoint: Callable[[str], None] = lambda _phase: None) -> None:
         self.root = Path(root)
         self.owner = owner
         self.run = run
         self.checkpoint = checkpoint
-        self._maintenance_instance = None
+        self._maintenance_instance: Maintenance | None = None
         need(self.root.is_absolute() and ".." not in self.root.parts, "INVALID_REQUEST")
 
-    def _maintenance(self):
+    def _maintenance(self) -> Maintenance:
         if self._maintenance_instance is None:
             spec = importlib.util.spec_from_file_location("sovagrid_vpn_source_maintenance",
                 Path(__file__).with_name("vpn_source_maintenance.py"))
             need(spec is not None and spec.loader is not None, "SOURCE_UNTRUSTED")
+            spec = cast("ModuleSpec", spec)
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            self._maintenance_instance = module.Maintenance(self, Refuse)
+            cast("Loader", spec.loader).exec_module(module)
+            self._maintenance_instance = cast("type[Maintenance]", module.Maintenance)(self, Refuse)
         return self._maintenance_instance
 
     def at(self, absolute: str) -> Path:
@@ -116,8 +129,16 @@ class Installer:
              "INVALID_REQUEST")
         return self.root / absolute.lstrip("/")
 
+    @overload
     def _inspect(self, absolute: str, *, directory: bool = False,
-                 absent: bool = False, private: bool = False):
+                 absent: Literal[False] = False, private: bool = False) -> os.stat_result: ...
+
+    @overload
+    def _inspect(self, absolute: str, *, directory: bool = False,
+                 absent: bool, private: bool = False) -> os.stat_result | None: ...
+
+    def _inspect(self, absolute: str, *, directory: bool = False,
+                 absent: bool = False, private: bool = False) -> os.stat_result | None:
         path = self.at(absolute)
         current = self.root
         for part in path.relative_to(self.root).parts:
@@ -217,9 +238,10 @@ class Installer:
         return hashes
 
     @staticmethod
-    def _validate_state(value: object) -> dict:
+    def _validate_state(value: object) -> SourceState:
         need(type(value) is dict and value.get("protocol") == PROTOCOL and
              value.get("phase") in ("active", "pending"), "STATE_CONFLICT")
+        value = cast(dict[str, Any], value)
         if value["phase"] == "active":
             need(set(value) == {"protocol", "phase", "source_manifest_sha256",
                                 "source_files", "package_files", "garbage_stage"}, "STATE_CONFLICT")
@@ -242,9 +264,9 @@ class Installer:
                 need(type(value["previous"]) is dict and value["previous"].get("phase") == "active",
                      "STATE_CONFLICT")
                 Installer._validate_state(value["previous"])
-        return value
+        return cast("SourceState", value)
 
-    def _state(self) -> tuple[dict | None, str]:
+    def _state(self) -> tuple[SourceState | None, str]:
         if self._inspect(STATE_DIR, directory=True, absent=True) is not None:
             self._inspect(STATE_DIR, directory=True, private=True)
             for entry in self.at(STATE_DIR).iterdir():
@@ -257,19 +279,18 @@ class Installer:
             return None, ZERO_SHA
         raw = self._read(STATE_FILE, limit=512 * 1024, private=True)
         try:
-            value = json.loads(raw, object_pairs_hook=unique_object)
-            self._validate_state(value)
+            value = self._validate_state(json.loads(raw, object_pairs_hook=unique_object))
             need(canonical(value) == raw, "STATE_CONFLICT")
         except (ValueError, TypeError, UnicodeError, RecursionError):
             raise Refuse("STATE_CONFLICT") from None
         return value, digest(raw)
 
-    def _save_state(self, value: dict) -> None:
+    def _save_state(self, value: SourceState) -> None:
         self._validate_state(value)
         self._write(STATE_FILE, canonical(value))
 
     @staticmethod
-    def project(source_root: Path, manifest: dict) -> tuple[dict[str, bytes], dict[str, bytes]]:
+    def project(source_root: Path, manifest: BundleManifest) -> tuple[dict[str, bytes], dict[str, bytes]]:
         hashes = manifest["sha256"]
         component = {key[len("sovagrid-vpn/"):]: expected for key, expected in hashes.items()
                      if key.startswith("sovagrid-vpn/")}
@@ -305,8 +326,10 @@ class Installer:
     def _hashmap(files: dict[str, bytes]) -> dict[str, str]:
         return {name: digest(raw) for name, raw in files.items()}
 
-    def _active_files(self, state: dict | None) -> str:
-        for destination, key in ((SOURCE_DEST, "source_files"), (PACKAGE_DEST, "package_files")):
+    def _active_files(self, state: SourceState | None) -> str:
+        components: tuple[tuple[str, SourceHashKey], ...] = (
+            (SOURCE_DEST, "source_files"), (PACKAGE_DEST, "package_files"))
+        for destination, key in components:
             info = self._inspect(destination, directory=True, absent=True)
             if state is None:
                 need(info is None, "OWNERSHIP_CONFLICT")
@@ -316,7 +339,7 @@ class Installer:
                                  "package": state["package_files"]})) if state else ZERO_SHA
 
     def preview(self, source_manifest_sha256: str,
-                source: dict[str, bytes], package: dict[str, bytes]) -> dict:
+                source: dict[str, bytes], package: dict[str, bytes]) -> SourcePreview:
         need(type(source_manifest_sha256) is str and SHA.fullmatch(source_manifest_sha256),
              "INVALID_REQUEST")
         maintenance = self._maintenance()
@@ -339,19 +362,21 @@ class Installer:
             # Bind the reviewed source state and exact broker/runtime snapshot
             # into the existing opaque CAS field, without exposing private data.
             state_sha = digest(canonical({"source_state": state_sha, "control": snapshot}))
-        expected = {"source_manifest_sha256": source_manifest_sha256,
+        expected: SourceExpected = {"source_manifest_sha256": source_manifest_sha256,
                     "installed_sha256": installed_sha, "state_sha256": state_sha,
                     "candidate_sha256": candidate_sha}
-        return {"protocol": PROTOCOL, "change": change,
+        reply: SourcePreview = {"protocol": PROTOCOL, "change": change,
                 "source_manifest_sha256": source_manifest_sha256,
                 "candidate_sha256": candidate_sha, "installed_sha256": installed_sha,
                 "state_sha256": state_sha,
-                "cleanup_required": bool(state and state["garbage_stage"]),
-                "expected": expected,
-                **({"maintenance_required": True} if snapshot is not None else {})}
+                "cleanup_required": bool(state and cast("ActiveSourceState", state)["garbage_stage"]),
+                "expected": expected}
+        if snapshot is not None:
+            reply["maintenance_required"] = True
+        return reply
 
     @contextmanager
-    def _lock(self):
+    def _lock(self) -> Iterator[None]:
         self._mkdir(STATE_DIR, 0o700)
         path = self.at(LOCK_FILE)
         if not os.path.lexists(path):
@@ -403,7 +428,7 @@ class Installer:
         shutil.rmtree(self.at(stage))
         self._fsync_dir("/opt")
 
-    def _rollback(self, pending: dict) -> None:
+    def _rollback(self, pending: PendingSourceState) -> None:
         need(pending["phase"] == "pending", "STATE_CONFLICT")
         stage = pending["stage"]
         previous = pending["previous"]
@@ -413,9 +438,10 @@ class Installer:
         # changed while the installed package stayed byte-for-byte identical.
         # A previous live tree with no backup is already restored (or was never
         # moved), including a repeated recovery after its backup was consumed.
-        for destination, key, old_name, discard in (
-                (SOURCE_DEST, "source_files", "old_source", "discard_source"),
-                (PACKAGE_DEST, "package_files", "old_package", "discard_package")):
+        components: tuple[tuple[str, SourceHashKey, str, str], ...] = (
+            (SOURCE_DEST, "source_files", "old_source", "discard_source"),
+            (PACKAGE_DEST, "package_files", "old_package", "discard_package"))
+        for destination, key, old_name, discard in components:
             old = stage + "/" + old_name
             discarded = stage + "/" + discard
             current = self._inspect(destination, directory=True, absent=True)
@@ -456,8 +482,8 @@ class Installer:
             self._rename(old, new)
         if previous is not None:
             self._active_files(previous)
-            old = {**previous, "garbage_stage": stage}
-            self._save_state(old)
+            restored: ActiveSourceState = {**previous, "garbage_stage": stage}
+            self._save_state(restored)
         self._remove_stage(stage)
         if previous is None:
             self._inspect(STATE_FILE)
@@ -467,7 +493,7 @@ class Installer:
             self._save_state({**previous, "garbage_stage": None})
 
     @contextmanager
-    def _installation_guard(self):
+    def _installation_guard(self) -> Iterator[None]:
         # Shared with normal installation, promotion and server updates. Lock
         # order is installation -> VPN source -> exact VPN resource locks.
         self._mkdir("/run", 0o755)
@@ -490,7 +516,7 @@ class Installer:
         finally:
             os.close(fd)
 
-    def recover(self) -> dict:
+    def recover(self) -> SourceRecovery:
         with self._installation_guard(), self._lock():
             maintenance = self._maintenance()
             if maintenance.exists():
@@ -510,7 +536,7 @@ class Installer:
             return {"protocol": PROTOCOL, "recovered": False}
 
     def apply(self, source_manifest_sha256: str, source: dict[str, bytes],
-              package: dict[str, bytes], expected: dict, *, maintenance: bool = False) -> dict:
+              package: dict[str, bytes], expected: SourceExpected, *, maintenance: bool = False) -> SourceApplied:
         need(type(expected) is dict and set(expected) == {"source_manifest_sha256",
              "installed_sha256", "state_sha256", "candidate_sha256"} and
              all(type(value) is str and SHA.fullmatch(value) for value in expected.values()) and
@@ -531,7 +557,7 @@ class Installer:
                         fresh, coordinator=coordinator, snapshot=snapshot)
             return self._apply_transaction(source_manifest_sha256, source, package, preview)
 
-    def _space(self, source, package, snapshot=None):
+    def _space(self, source: dict[str, bytes], package: dict[str, bytes], snapshot: MaintenanceSnapshot | None = None) -> None:
         # Reserve room for both staged trees and durable rollback metadata on
         # each actual filesystem, before stopping any unit or saving intent.
         costs = {"/opt": sum(len(raw) for raw in source.values()) +
@@ -542,7 +568,7 @@ class Installer:
             for absolute, item in snapshot["new_files"].items():
                 parent = str(Path(absolute).parent)
                 costs[parent] = costs.get(parent, 0) + len(item["data"]) + 65536
-        devices = {}
+        devices: dict[int, list[int]] = {}
         for absolute, cost in costs.items():
             existing = self.at(absolute)
             while not existing.exists():
@@ -556,42 +582,46 @@ class Installer:
         need(all(available >= cost + 16 * 1024 * 1024 for available, cost in devices.values()),
              "INSUFFICIENT_SPACE")
 
-    def _apply_transaction(self, source_manifest_sha256, source, package, preview,
-                           *, coordinator=None, snapshot=None):
+    def _apply_transaction(self, source_manifest_sha256: str, source: dict[str, bytes],
+                           package: dict[str, bytes], preview: SourcePreview,
+                           *, coordinator: Maintenance | None = None,
+                           snapshot: MaintenanceSnapshot | None = None) -> SourceApplied:
         if preview["change"] != "current":
             self._space(source, package, snapshot)
         if preview["cleanup_required"]:
             state, _ = self._state()
             need(state is not None and state["phase"] == "active", "STATE_CONFLICT")
-            self._remove_stage(state["garbage_stage"])
-            self._save_state({**state, "garbage_stage": None})
+            active_state = cast("ActiveSourceState", state)
+            self._remove_stage(cast(str, active_state["garbage_stage"]))
+            self._save_state({**active_state, "garbage_stage": None})
         if preview["change"] == "current":
             return {"protocol": PROTOCOL, "installed": True, "changed": False,
                     "source_manifest_sha256": source_manifest_sha256,
                     "candidate_sha256": preview["candidate_sha256"], "cleanup_required": False}
         previous, _ = self._state()
         stage = "/opt/.sovagrid-vpn-source-" + uuid.uuid4().hex
-        pending = {"protocol": PROTOCOL, "phase": "pending", "stage": stage,
+        pending: PendingSourceState = {"protocol": PROTOCOL, "phase": "pending", "stage": stage,
                    "source_manifest_sha256": source_manifest_sha256,
                    "source_files": self._hashmap(source),
-                   "package_files": self._hashmap(package), "previous": previous}
-        journal = None
+                   "package_files": self._hashmap(package), "previous": cast("ActiveSourceState | None", previous)}
+        journal: MaintenanceState | None = None
         committed = False
+        control_snapshot = cast("MaintenanceSnapshot", snapshot)
         self._save_state(pending)
         try:
             if coordinator:
                 journal = coordinator.save({"protocol": 1, "phase": "prepared",
-                                            "snapshot": snapshot, "pending": pending})
+                                            "snapshot": control_snapshot, "pending": pending})
             self._mkdir(stage, 0o700)
             self._write_tree(stage + "/new_source", source)
             self._write_tree(stage + "/new_package", package)
             need(self._tree(stage + "/new_source") == pending["source_files"] and
                  self._tree(stage + "/new_package") == pending["package_files"], "SOURCE_CHANGED")
             if coordinator:
-                coordinator.check_files(snapshot)
-                coordinator.barriers(snapshot)
-                coordinator.stop(snapshot)
-                journal = coordinator.save(journal, "stopped")
+                coordinator.check_files(control_snapshot)
+                coordinator.barriers(control_snapshot)
+                coordinator.stop(control_snapshot)
+                journal = coordinator.save(cast("MaintenanceState", journal), "stopped")
             self._mkdir("/opt/sovagrid-src", 0o755)
             self._mkdir("/opt/sovagrid-vpn", 0o755)
             if previous is not None:
@@ -605,17 +635,17 @@ class Installer:
             need(self._tree(SOURCE_DEST) == pending["source_files"] and
                  self._tree(PACKAGE_DEST) == pending["package_files"], "STATE_CONFLICT")
             if coordinator:
-                journal = coordinator.install_files(journal)
-                coordinator.restart(snapshot)
+                journal = coordinator.install_files(cast("MaintenanceState", journal))
+                coordinator.restart(control_snapshot)
                 journal = coordinator.save(journal, "runtime_started")
-            active = {"protocol": PROTOCOL, "phase": "active",
+            active: ActiveSourceState = {"protocol": PROTOCOL, "phase": "active",
                       "source_manifest_sha256": source_manifest_sha256,
                       "source_files": pending["source_files"],
                       "package_files": pending["package_files"], "garbage_stage": stage}
             self._save_state(active)
             self.checkpoint("source_committed")
             if coordinator:
-                journal = coordinator.save(journal, "committed")
+                journal = coordinator.save(cast("MaintenanceState", journal), "committed")
             committed = True
         except Exception:
             try:
@@ -628,7 +658,7 @@ class Installer:
             raise
         try:
             if coordinator:
-                coordinator.cleanup_committed(journal)
+                coordinator.cleanup_committed(cast("MaintenanceState", journal))
             else:
                 self._remove_stage(stage)
                 self._save_state({**active, "garbage_stage": None})
@@ -649,9 +679,10 @@ def _staged_source() -> tuple[Path, str, dict[str, bytes], dict[str, bytes]]:
     helper = source_root / "sovagrid-blueprint/deploy/remote_agent.py"
     spec = importlib.util.spec_from_file_location("sovagrid_remote_agent_source", helper)
     need(spec is not None and spec.loader is not None, "SOURCE_UNTRUSTED")
+    spec = cast("ModuleSpec", spec)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    source_sha, manifest = module.Source(module.Files(), str(source_root)).verify()
+    cast("Loader", spec.loader).exec_module(module)
+    source_sha, manifest = cast("tuple[str, BundleManifest]", module.Source(module.Files(), str(source_root)).verify())
     source, package = Installer.project(source_root, manifest)
     return source_root, source_sha, source, package
 
@@ -659,6 +690,8 @@ def _staged_source() -> tuple[Path, str, dict[str, bytes], dict[str, bytes]]:
 def main() -> int:
     os.umask(0o077)
     try:
+        result: SourcePreview | SourceApplied | SourceRecovery
+        response: dict[str, object]
         need(os.geteuid() == 0, "ROOT_REQUIRED")
         raw = sys.stdin.buffer.read(MAX_RPC + 1)
         need(len(raw) <= MAX_RPC, "INVALID_REQUEST")
