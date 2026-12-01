@@ -456,7 +456,8 @@ class RestoreInspectionTest(unittest.TestCase):
                       required)
 
     def test_known_private_file_checks_owner_group_and_mode(self):
-        source = restore.backup.CORE[0]
+        source = next(item for item in restore.backup.CORE
+                      if item.path == "/var/lib/sovagrid/hub")
         member = tarfile.TarInfo("var/lib/sovagrid/hub/hub.sqlite")
         member.type = tarfile.REGTYPE
         member.uid, member.gid, member.mode = 10001, 10001, 0o600
