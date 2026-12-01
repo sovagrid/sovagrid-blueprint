@@ -109,7 +109,8 @@ class PromotionTests(unittest.TestCase):
         self.assertNotIn("ReadWritePaths=/var/lib/sovagrid-agent\n", promotion.UNIT_TEXT)
         self.assertNotIn("--config /etc/sovagrid/agent.json", promotion.UNIT_TEXT)
 
-    def test_local_uid_has_no_external_agent_group_or_identity(self):
+    @mock.patch.object(promotion.service_accounts, "ensure_dynamic")
+    def test_local_uid_has_no_external_agent_group_or_identity(self, ensure_identity):
         local_group = SimpleNamespace(gr_gid=1005, gr_mem=[])
         external_group = SimpleNamespace(gr_gid=999, gr_mem=[])
         local_user = SimpleNamespace(pw_uid=1005, pw_gid=1005,
@@ -122,6 +123,7 @@ class PromotionTests(unittest.TestCase):
                                local_user if name == "sovagrid-local" else external_user), \
              mock.patch.object(promotion.os, "getgrouplist", return_value=[1005]):
             self.assertEqual(promotion._local_identity(), (1005, 1005))
+        ensure_identity.assert_called_once_with("local")
         with mock.patch.object(promotion.grp, "getgrnam", side_effect=lambda name:
                                local_group if name == "sovagrid-local" else external_group), \
              mock.patch.object(promotion.pwd, "getpwnam", side_effect=lambda name:
@@ -129,6 +131,7 @@ class PromotionTests(unittest.TestCase):
              mock.patch.object(promotion.os, "getgrouplist", return_value=[1005, 999]):
             with self.assertRaises(promotion.PromotionError):
                 promotion._local_identity()
+
         same_gid = SimpleNamespace(gr_gid=999, gr_mem=[])
         with mock.patch.object(promotion.grp, "getgrnam", side_effect=lambda name:
                                same_gid if name == "sovagrid-local" else external_group), \
@@ -137,6 +140,19 @@ class PromotionTests(unittest.TestCase):
              mock.patch.object(promotion.os, "getgrouplist", return_value=[1005]):
             with self.assertRaises(promotion.PromotionError):
                 promotion._local_identity()
+
+    def test_local_identity_refuses_changed_ownership_before_nss_or_paths(self):
+        with mock.patch.object(promotion.service_accounts, "ensure_dynamic", side_effect=
+                               promotion.service_accounts.AccountError("changed ownership")) as ensure, \
+             mock.patch.object(promotion.pwd, "getpwnam") as user, \
+             mock.patch.object(promotion.grp, "getgrnam") as group, \
+             mock.patch.object(promotion, "_local_directory") as directory:
+            with self.assertRaisesRegex(promotion.PromotionError, "changed ownership"):
+                promotion._ensure_local_private_paths()
+        ensure.assert_called_once_with("local")
+        user.assert_not_called()
+        group.assert_not_called()
+        directory.assert_not_called()
 
     def test_activation_refuses_changed_external_state_before_hub_action(self):
         with tempfile.TemporaryDirectory() as folder:

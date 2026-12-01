@@ -170,18 +170,12 @@ def _install_unit(name: str, raw: bytes) -> None:
 def _ensure_shell() -> None:
     name = promotion.LOCAL_SHELL
     try:
-        group = grp.getgrnam(name)
-    except KeyError:
-        subprocess.run(["groupadd", "--system", name], check=True, timeout=20)
-        group = grp.getgrnam(name)
+        promotion.service_accounts.ensure_dynamic("local-shell")
+    except promotion.service_accounts.AccountError as exc:
+        raise Refused("SHELL_IDENTITY") from exc
+    group = grp.getgrnam(name)
     need(not group.gr_mem, "SHELL_IDENTITY")
-    try:
-        user = pwd.getpwnam(name)
-    except KeyError:
-        subprocess.run(["useradd", "--system", "--gid", name, "--home-dir",
-                        str(promotion.LOCAL_SHELL_HOME), "--shell", "/usr/sbin/nologin", name],
-                       check=True, timeout=20)
-        user = pwd.getpwnam(name)
+    user = pwd.getpwnam(name)
     local = pwd.getpwnam(promotion.LOCAL_USER)
     external = pwd.getpwnam("sovagrid")
     need(user.pw_uid != 0 and user.pw_uid not in (local.pw_uid, external.pw_uid) and

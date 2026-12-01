@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import fcntl
 import grp
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -34,8 +35,16 @@ from typing import TYPE_CHECKING, TypeVar, cast
 from collections.abc import Callable, Mapping
 
 if TYPE_CHECKING:
+    from deploy import service_accounts as service_accounts
     from deploy.local_operation_types import LocalOperations, LocalRecord
     from deploy.promotion_types import ExternalSnapshot, FileStamp, LocalAPIReply, PromotionReply
+else:
+    _accounts_spec = importlib.util.spec_from_file_location(
+        __name__ + "_service_accounts", Path(__file__).with_name("service_accounts.py"))
+    assert _accounts_spec and _accounts_spec.loader
+    service_accounts = importlib.util.module_from_spec(_accounts_spec)
+    sys.modules[_accounts_spec.name] = service_accounts
+    _accounts_spec.loader.exec_module(service_accounts)
 
 
 _Result = TypeVar("_Result")
@@ -683,18 +692,12 @@ def _install_agent_source(files: list[Path], hashes: Mapping[str, str]) -> None:
 def _local_identity() -> tuple[int, int]:
     """Create a separate unprivileged identity without external Agent groups."""
     try:
-        group = grp.getgrnam(LOCAL_USER)
-    except KeyError:
-        subprocess.run(["groupadd", "--system", LOCAL_USER], check=True, timeout=20)
-        group = grp.getgrnam(LOCAL_USER)
+        service_accounts.ensure_dynamic("local")
+    except service_accounts.AccountError as exc:
+        raise PromotionError(str(exc)) from exc
+    group = grp.getgrnam(LOCAL_USER)
     need(not group.gr_mem, "Local Agent group has unexpected members")
-    try:
-        user = pwd.getpwnam(LOCAL_USER)
-    except KeyError:
-        subprocess.run(["useradd", "--system", "--gid", LOCAL_USER, "--home-dir",
-                        str(LOCAL_DATA), "--shell", "/usr/sbin/nologin", LOCAL_USER],
-                       check=True, timeout=20)
-        user = pwd.getpwnam(LOCAL_USER)
+    user = pwd.getpwnam(LOCAL_USER)
     need(user.pw_uid != 0 and user.pw_gid == group.gr_gid and
          user.pw_dir == str(LOCAL_DATA) and user.pw_shell == "/usr/sbin/nologin" and
          os.getgrouplist(LOCAL_USER, user.pw_gid) == [user.pw_gid],

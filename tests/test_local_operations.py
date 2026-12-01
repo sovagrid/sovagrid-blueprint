@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -28,6 +29,64 @@ operations = module("sovagrid_local_operations_test", "local_operations.py")
 
 
 class LocalOperationsTests(unittest.TestCase):
+    def test_shell_identity_uses_tracked_creation_before_private_home(self):
+        shell = SimpleNamespace(pw_uid=1006, pw_gid=1006,
+                                pw_dir=str(operations.promotion.LOCAL_SHELL_HOME),
+                                pw_shell="/usr/sbin/nologin")
+        users = {"sovagrid-local-shell": shell,
+                 "sovagrid-local": SimpleNamespace(pw_uid=1005, pw_gid=1005),
+                 "sovagrid": SimpleNamespace(pw_uid=999, pw_gid=999)}
+        group = SimpleNamespace(gr_gid=1006, gr_mem=[])
+        with mock.patch.object(operations.promotion.service_accounts, "ensure_dynamic") as ensure, \
+             mock.patch.object(operations.pwd, "getpwnam", side_effect=users.__getitem__), \
+             mock.patch.object(operations.grp, "getgrnam", return_value=group), \
+             mock.patch.object(operations.os, "getgrouplist", return_value=[1006]), \
+             mock.patch.object(operations.promotion, "_local_directory") as directory:
+            operations._ensure_shell()
+        ensure.assert_called_once_with("local-shell")
+        directory.assert_called_once_with(operations.promotion.LOCAL_SHELL_HOME,
+                                          uid=1006, gid=1006, mode=0o700)
+
+    def test_shell_identity_refuses_changed_ownership_before_nss_or_paths(self):
+        with mock.patch.object(operations.promotion.service_accounts, "ensure_dynamic", side_effect=
+                               operations.promotion.service_accounts.AccountError("changed ownership")) as ensure, \
+             mock.patch.object(operations.pwd, "getpwnam") as user, \
+             mock.patch.object(operations.grp, "getgrnam") as group, \
+             mock.patch.object(operations.promotion, "_local_directory") as directory:
+            with self.assertRaisesRegex(operations.Refused, "SHELL_IDENTITY"):
+                operations._ensure_shell()
+        ensure.assert_called_once_with("local-shell")
+        user.assert_not_called()
+        group.assert_not_called()
+        directory.assert_not_called()
+
+    def test_shell_identity_keeps_nss_isolation_checks_before_private_home(self):
+        expected = {"pw_uid": 1006, "pw_gid": 1006,
+                    "pw_dir": str(operations.promotion.LOCAL_SHELL_HOME),
+                    "pw_shell": "/usr/sbin/nologin"}
+        cases = (({"pw_uid": 0}, [], [1006]),
+                 ({"pw_uid": 1005}, [], [1006]),
+                 ({"pw_uid": 999}, [], [1006]),
+                 ({"pw_gid": 999}, [], [1006]),
+                 ({"pw_dir": "/other"}, [], [1006]),
+                 ({"pw_shell": "/bin/sh"}, [], [1006]),
+                 ({}, ["someone"], [1006]),
+                 ({}, [], [1006, 999]))
+        for changes, members, supplementary in cases:
+            with self.subTest(changes=changes, members=members, supplementary=supplementary):
+                users = {"sovagrid-local-shell": SimpleNamespace(**{**expected, **changes}),
+                         "sovagrid-local": SimpleNamespace(pw_uid=1005, pw_gid=1005),
+                         "sovagrid": SimpleNamespace(pw_uid=999, pw_gid=999)}
+                group = SimpleNamespace(gr_gid=1006, gr_mem=members)
+                with mock.patch.object(operations.promotion.service_accounts, "ensure_dynamic"), \
+                     mock.patch.object(operations.pwd, "getpwnam", side_effect=users.__getitem__), \
+                     mock.patch.object(operations.grp, "getgrnam", return_value=group), \
+                     mock.patch.object(operations.os, "getgrouplist", return_value=supplementary), \
+                     mock.patch.object(operations.promotion, "_local_directory") as directory:
+                    with self.assertRaisesRegex(operations.Refused, "SHELL_IDENTITY"):
+                        operations._ensure_shell()
+                directory.assert_not_called()
+
     def test_local_config_uses_only_fixed_socket_and_workspace_after_opt_in(self):
         saved = {"server_id": "00000000-0000-4000-8000-000000000001", "commands": True}
         disabled = json.loads(promotion._config_bytes(saved, operations={
