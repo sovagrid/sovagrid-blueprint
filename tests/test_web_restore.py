@@ -254,14 +254,27 @@ class JobTests(unittest.TestCase):
                 "authorize": lambda: self.authorized.append(True)}
 
     def prepared(self):
-        self.jobs.prepare(OP, {"kind": "backup", "id": SOURCE}, **self.args())
         deadline = time.monotonic() + 3
-        while self.jobs.status(OP)["worker_active"] and time.monotonic() < deadline:
+        transient = ("SOURCE_CHANGED", "UNSAFE_STATE")
+        try:
+            self.jobs.prepare(OP, {"kind": "backup", "id": SOURCE}, **self.args())
+        except RestoreError as error:
+            if error.code not in transient:
+                raise
+            # The worker may replace state before prepare's initial status read.
+            # Like the UI, read the same operation instead of starting it again.
+        while True:
+            try:
+                value = self.jobs.status(OP)
+            except RestoreError as error:
+                if error.code not in transient or time.monotonic() >= deadline:
+                    raise
+            else:
+                if not value["worker_active"]:
+                    self.assertEqual(value["phase"], "review", value)
+                    return value
+                self.assertLess(time.monotonic(), deadline, "Background preparation did not finish")
             time.sleep(.005)
-        value = self.jobs.status(OP)
-        self.assertFalse(value["worker_active"])
-        self.assertEqual(value["phase"], "review", value)
-        return value
 
     def test_background_prepare_persists_only_pins_and_metadata_and_rechecks_role(self):
         value = self.prepared()
