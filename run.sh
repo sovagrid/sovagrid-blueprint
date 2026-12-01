@@ -827,12 +827,27 @@ if (( journal_disable_requested )); then
     fi
   done
 fi
-if (( ! hub_only )) && [[ -e /etc/systemd/system/sovagrid-agent.service && ! -f /etc/sovagrid/.agent-unit-managed-by-run-sh ]]; then
-  die 'an unmanaged sovagrid-agent.service already exists; inspect it before installing the Agent'
+# Refuse foreign host units before any ownership marker can be published.
+if (( ! hub_only )); then
+  if [[ -e /etc/sovagrid/.agent-unit-managed-by-run-sh || -L /etc/sovagrid/.agent-unit-managed-by-run-sh ]]; then
+    [[ -f /etc/sovagrid/.agent-unit-managed-by-run-sh && ! -L /etc/sovagrid/.agent-unit-managed-by-run-sh &&
+       $(stat -c '%U:%G:%a:%h' /etc/sovagrid/.agent-unit-managed-by-run-sh) == root:root:600:1 ]] || die 'Agent unit marker is unsafe'
+  fi
+  if [[ ( -e /etc/systemd/system/sovagrid-agent.service || -L /etc/systemd/system/sovagrid-agent.service ) &&
+        ! -f /etc/sovagrid/.agent-unit-managed-by-run-sh ]]; then
+    die 'an unmanaged sovagrid-agent.service already exists; inspect it before installing the Agent'
+  fi
 fi
-if [[ -e /etc/systemd/system/sovagrid-vpn-status.service && ! -f /etc/sovagrid/.vpn-unit-managed-by-run-sh ]]; then
-  die 'an unmanaged sovagrid-vpn-status.service already exists; inspect it before installing the VPN inventory'
+if [[ -e /etc/sovagrid/.vpn-unit-managed-by-run-sh || -L /etc/sovagrid/.vpn-unit-managed-by-run-sh ]]; then
+  [[ -f /etc/sovagrid/.vpn-unit-managed-by-run-sh && ! -L /etc/sovagrid/.vpn-unit-managed-by-run-sh &&
+     $(stat -c '%U:%G:%a:%h' /etc/sovagrid/.vpn-unit-managed-by-run-sh) == root:root:600:1 ]] || die 'VPN inventory marker is unsafe'
 fi
+for unit in sovagrid-vpn-status.service sovagrid-vpn-status.timer; do
+  if [[ ( -e /etc/systemd/system/$unit || -L /etc/systemd/system/$unit ) &&
+        ! -f /etc/sovagrid/.vpn-unit-managed-by-run-sh ]]; then
+    die "an unmanaged $unit already exists; inspect it before installing the VPN inventory"
+  fi
+done
 if [[ -e $release_feed_marker || -L $release_feed_marker ]]; then
   [[ -f $release_feed_marker && ! -L $release_feed_marker &&
      $(stat -c '%U:%G:%a:%h' "$release_feed_marker") == root:root:600:1 ]] || die 'release-feed ownership marker is unsafe'
@@ -879,34 +894,115 @@ for web_agent_unit in sovagrid-web-agent-control.service sovagrid-web-agent-cont
   fi
 done
 if (( with_wireguard )); then
+  if [[ -e /etc/sovagrid/.vpn-control-managed-by-run-sh || -L /etc/sovagrid/.vpn-control-managed-by-run-sh ]]; then
+    [[ -f /etc/sovagrid/.vpn-control-managed-by-run-sh && ! -L /etc/sovagrid/.vpn-control-managed-by-run-sh &&
+       $(stat -c '%U:%G:%a:%h' /etc/sovagrid/.vpn-control-managed-by-run-sh) == root:root:600:1 ]] || die 'VPN control marker is unsafe'
+  fi
   for unit in sovagrid-vpn-control.service sovagrid-vpn-control.socket; do
-    if [[ -e /etc/systemd/system/$unit && ! -f /etc/sovagrid/.vpn-control-managed-by-run-sh ]]; then
+    if [[ ( -e /etc/systemd/system/$unit || -L /etc/systemd/system/$unit ) && ! -f /etc/sovagrid/.vpn-control-managed-by-run-sh ]]; then
       die "an unmanaged $unit already exists; inspect it before installing VPN control"
     fi
   done
 fi
 if (( with_terminal )); then
+  if [[ -e /etc/sovagrid/.terminal-unit-managed-by-run-sh || -L /etc/sovagrid/.terminal-unit-managed-by-run-sh ]]; then
+    [[ -f /etc/sovagrid/.terminal-unit-managed-by-run-sh && ! -L /etc/sovagrid/.terminal-unit-managed-by-run-sh &&
+       $(stat -c '%U:%G:%a:%h' /etc/sovagrid/.terminal-unit-managed-by-run-sh) == root:root:600:1 ]] || die 'terminal unit marker is unsafe'
+  fi
   for unit in sovagrid-terminal-control.service sovagrid-terminal-control.socket; do
-    if [[ -e /etc/systemd/system/$unit && ! -f /etc/sovagrid/.terminal-unit-managed-by-run-sh ]]; then
+    if [[ ( -e /etc/systemd/system/$unit || -L /etc/systemd/system/$unit ) && ! -f /etc/sovagrid/.terminal-unit-managed-by-run-sh ]]; then
       die "an unmanaged $unit already exists; inspect it before installing the PTY broker"
     fi
   done
 fi
-if (( with_journal )); then
-  if [[ -e /etc/sovagrid/.journal-managed-by-run-sh || -L /etc/sovagrid/.journal-managed-by-run-sh ]]; then
-    [[ -f /etc/sovagrid/.journal-managed-by-run-sh && ! -L /etc/sovagrid/.journal-managed-by-run-sh &&
-       $(stat -c '%U:%G:%a' /etc/sovagrid/.journal-managed-by-run-sh) == root:root:600 ]] || die 'journal install marker is unsafe'
+journal_install_preflight() {
+  local marker=/etc/sovagrid/.journal-managed-by-run-sh directory=/etc/sovagrid-journal
+  local receipt=$directory/.prepared-by-run-sh managed=0 pending=0 unit
+  if [[ -e $marker || -L $marker ]]; then
+    [[ -f $marker && ! -L $marker && $(stat -c '%U:%G:%a:%h' "$marker") == root:root:600:1 ]] ||
+      die 'journal install marker is unsafe'
+    managed=1
+  fi
+  if [[ -e $directory || -L $directory ]]; then
+    [[ -d $directory && ! -L $directory && $(stat -c '%U:%G:%a' "$directory") == root:sovagrid-journal:750 ]] ||
+      die 'journal policy directory has unsafe ownership or mode'
+    if [[ -e $receipt || -L $receipt ]]; then
+      [[ -f $receipt && ! -L $receipt && $(stat -c '%U:%G:%a:%h' "$receipt") == root:root:600:1 ]] &&
+        printf 'SOVAGRID_JOURNAL_PREPARED_V1\n' | cmp -s - "$receipt" || die 'journal preparation receipt is unsafe'
+      pending=1
+    fi
+    (( managed || pending )) || die 'an unmanaged journal policy directory already exists'
+    if (( ! managed )); then
+      [[ -z $(find "$directory" -mindepth 1 -maxdepth 1 ! -name .prepared-by-run-sh -print -quit) ]] ||
+        die 'pending journal directory has unexpected files'
+    fi
+  elif (( managed )); then
+    die 'managed journal policy directory is missing'
   fi
   for unit in sovagrid-journal-control.service sovagrid-journal-control.socket; do
-    if [[ ( -e /etc/systemd/system/$unit || -L /etc/systemd/system/$unit ) &&
-          ! -f /etc/sovagrid/.journal-managed-by-run-sh ]]; then
+    if [[ ( -e /etc/systemd/system/$unit || -L /etc/systemd/system/$unit ) && $managed == 0 ]]; then
       die "an unmanaged $unit already exists; inspect it before installing the journal broker"
     fi
   done
-  if [[ ( -e /etc/sovagrid-journal/units.json || -L /etc/sovagrid-journal/units.json ) &&
-        ! -f /etc/sovagrid/.journal-managed-by-run-sh ]]; then
+  if [[ ( -e $directory/units.json || -L $directory/units.json ) && $managed == 0 ]]; then
     die 'an unmanaged journal policy already exists; inspect it before installing the journal broker'
   fi
+}
+
+installation_sync() {
+  /usr/bin/python3 -B -I - "$@" <<'PY_SYNC'
+import os, sys
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+PY_SYNC
+}
+
+journal_install_prepare() (
+  # This is durable ownership intent, before policy, units or activation.
+  # A receipt moves with a new directory so an interrupted marker write can retry.
+  local marker=/etc/sovagrid/.journal-managed-by-run-sh directory=/etc/sovagrid-journal
+  journal_prepare_stage=
+  journal_marker_stage=
+  journal_install_preflight
+  [[ -d /etc && ! -L /etc && $(stat -c '%U' /etc) == root &&
+     -z $(find /etc -maxdepth 0 -perm /022 -print -quit) &&
+     -d /etc/sovagrid && ! -L /etc/sovagrid && $(stat -c '%U:%G:%a' /etc/sovagrid) == root:sovagrid:750 ]] ||
+    die 'journal preparation parent is unsafe'
+  trap 'if [[ -n $journal_marker_stage && -f $journal_marker_stage && ! -L $journal_marker_stage ]]; then rm -f -- "$journal_marker_stage"; fi
+        if [[ -n $journal_prepare_stage && -d $journal_prepare_stage && ! -L $journal_prepare_stage ]]; then rm -f -- "$journal_prepare_stage/.prepared-by-run-sh"; rmdir -- "$journal_prepare_stage" 2>/dev/null || true; fi' EXIT
+  if [[ ! -e $directory && ! -L $directory ]]; then
+    journal_prepare_stage=$(mktemp -d /etc/.sovagrid-journal-prepare.XXXXXXXX)
+    printf 'SOVAGRID_JOURNAL_PREPARED_V1\n' > "$journal_prepare_stage/.prepared-by-run-sh"
+    chown root:root "$journal_prepare_stage/.prepared-by-run-sh"
+    chmod 0600 "$journal_prepare_stage/.prepared-by-run-sh"
+    chown root:sovagrid-journal "$journal_prepare_stage"
+    chmod 0750 "$journal_prepare_stage"
+    installation_sync "$journal_prepare_stage/.prepared-by-run-sh" "$journal_prepare_stage"
+    mv -Tn -- "$journal_prepare_stage" "$directory"
+    [[ ! -e $journal_prepare_stage && ! -L $journal_prepare_stage ]] || die 'journal policy directory appeared during preparation'
+    journal_prepare_stage=
+    installation_sync /etc
+  fi
+  journal_install_preflight
+  if [[ ! -e $marker && ! -L $marker ]]; then
+    journal_marker_stage=$(mktemp /etc/sovagrid/.journal-marker.XXXXXXXX)
+    chown root:root "$journal_marker_stage"
+    chmod 0600 "$journal_marker_stage"
+    installation_sync "$journal_marker_stage"
+    mv -Tn -- "$journal_marker_stage" "$marker"
+    [[ ! -e $journal_marker_stage && ! -L $journal_marker_stage ]] || die 'journal marker appeared during preparation'
+    journal_marker_stage=
+  fi
+  journal_install_preflight
+  installation_sync "$marker" /etc/sovagrid
+  rm -f -- "$directory/.prepared-by-run-sh"
+  installation_sync "$directory"
+)
+
+if (( with_journal )); then
+  journal_install_preflight
 fi
 container_inventory_preflight() {
   local marker=/etc/sovagrid/.containers-managed-by-run-sh directory=/var/lib/sovagrid-containers
@@ -1425,15 +1521,7 @@ if (( with_terminal )); then
   install -d -o sovagrid-shell -g sovagrid-shell -m 0700 /var/lib/sovagrid-shell
 fi
 if (( with_journal )); then
-  if [[ -e /etc/sovagrid-journal || -L /etc/sovagrid-journal ]]; then
-    [[ -d /etc/sovagrid-journal && ! -L /etc/sovagrid-journal ]] || die 'journal policy directory must be a real directory'
-    [[ -f /etc/sovagrid/.journal-managed-by-run-sh ]] || die 'an unmanaged journal policy directory already exists'
-    [[ $(stat -c '%U:%G:%a' /etc/sovagrid-journal) == root:sovagrid-journal:750 ]] || die 'journal policy directory has unsafe ownership or mode'
-  elif [[ -f /etc/sovagrid/.journal-managed-by-run-sh ]]; then
-    die 'managed journal policy directory is missing'
-  fi
-  install -d -o root -g sovagrid-journal -m 0750 /etc/sovagrid-journal
-  [[ $(stat -c '%U:%G:%a' /etc/sovagrid-journal) == root:sovagrid-journal:750 ]] || die 'journal policy directory has unsafe ownership or mode'
+  journal_install_prepare
 fi
 if (( with_containers || containers_disable_requested )); then
   container_inventory_prepare
@@ -1793,10 +1881,17 @@ for repo in "${notice_repos[@]}"; do
     mv -Tf -- "$temporary" "$destination"
   done
 done
+if [[ ! -e /etc/sovagrid/.vpn-unit-managed-by-run-sh && ! -L /etc/sovagrid/.vpn-unit-managed-by-run-sh ]]; then
+  temporary=$(mktemp /etc/sovagrid/.vpn-unit-marker.XXXXXXXX)
+  chown root:root "$temporary"
+  chmod 0600 "$temporary"
+  installation_sync "$temporary"
+  mv -Tn -- "$temporary" /etc/sovagrid/.vpn-unit-managed-by-run-sh
+  [[ ! -e $temporary && ! -L $temporary ]] || die 'ownership marker appeared during preparation'
+  installation_sync /etc/sovagrid/.vpn-unit-managed-by-run-sh /etc/sovagrid
+fi
 install -o root -g root -m 0644 "$source_root/sovagrid-vpn/deploy/sovagrid-vpn-status.service" /etc/systemd/system/sovagrid-vpn-status.service
 install -o root -g root -m 0644 "$source_root/sovagrid-vpn/deploy/sovagrid-vpn-status.timer" /etc/systemd/system/sovagrid-vpn-status.timer
-touch /etc/sovagrid/.vpn-unit-managed-by-run-sh
-chmod 0600 /etc/sovagrid/.vpn-unit-managed-by-run-sh
 systemctl daemon-reload
 systemctl enable --now sovagrid-vpn-status.timer
 systemctl start sovagrid-vpn-status.service
@@ -1839,6 +1934,15 @@ if (( with_wireguard )); then
   done
   systemd-analyze verify "$source_root/sovagrid-vpn/deploy/sovagrid-vpn-control.service" \
     "$source_root/sovagrid-vpn/deploy/sovagrid-vpn-control.socket" || die 'VPN control systemd units are invalid'
+  if [[ ! -e /etc/sovagrid/.vpn-control-managed-by-run-sh && ! -L /etc/sovagrid/.vpn-control-managed-by-run-sh ]]; then
+    temporary=$(mktemp /etc/sovagrid/.vpn-control-marker.XXXXXXXX)
+    chown root:root "$temporary"
+    chmod 0600 "$temporary"
+    installation_sync "$temporary"
+    mv -Tn -- "$temporary" /etc/sovagrid/.vpn-control-managed-by-run-sh
+    [[ ! -e $temporary && ! -L $temporary ]] || die 'ownership marker appeared during preparation'
+    installation_sync /etc/sovagrid/.vpn-control-managed-by-run-sh /etc/sovagrid
+  fi
   for unit in sovagrid-vpn-control.service sovagrid-vpn-control.socket; do
     destination=/etc/systemd/system/$unit
     [[ ! -L $destination ]] || die "$destination must not be a symlink"
@@ -1846,8 +1950,6 @@ if (( with_wireguard )); then
     install -o root -g root -m 0644 "$source_root/sovagrid-vpn/deploy/$unit" "$temporary"
     mv -Tf -- "$temporary" "$destination"
   done
-  touch /etc/sovagrid/.vpn-control-managed-by-run-sh
-  chmod 0600 /etc/sovagrid/.vpn-control-managed-by-run-sh
   systemctl daemon-reload
   systemctl enable --now sovagrid-vpn-control.socket
   systemctl restart sovagrid-vpn-control.service
@@ -1931,11 +2033,15 @@ fi
 
 agent_config=/etc/sovagrid/agent.json
 agent_token=/etc/sovagrid/agent.token
-if [[ -e $agent_config || -e $agent_token ]]; then
+agent_enrollment_receipt=/etc/sovagrid/.agent-enrollment-pending.json
+if [[ ( -e $agent_config || -L $agent_config || -e $agent_token || -L $agent_token ) &&
+      ! -e $agent_enrollment_receipt && ! -L $agent_enrollment_receipt ]]; then
   [[ -f $agent_config && -f $agent_token && ! -L $agent_config && ! -L $agent_token ]] || die 'Agent config/token is incomplete or a symlink; inspect it manually'
 else
-  [[ -f $admin_password && ! -L $admin_password ]] || die 'existing Hub database needs the current admin password in /etc/sovagrid/admin-password for Agent enrollment'
-  [[ $(stat -c '%u:%a' "$admin_password") == 0:600 ]] || die 'admin password must be root-owned, mode 0600'
+  if [[ ! -e $agent_enrollment_receipt && ! -L $agent_enrollment_receipt ]]; then
+    [[ -f $admin_password && ! -L $admin_password ]] || die 'existing Hub database needs the current admin password in /etc/sovagrid/admin-password for Agent enrollment'
+    [[ $(stat -c '%u:%a' "$admin_password") == 0:600 ]] || die 'admin password must be root-owned, mode 0600'
+  fi
   python3 "$blueprint_dir/deploy/enroll_agent.py" \
     --name "$(hostname -s)" \
     --config "$agent_config" \
@@ -1969,6 +2075,15 @@ fi
 if (( with_terminal )); then
   systemd-analyze verify "$source_root/sovagrid-agent/deploy/sovagrid-terminal-control.service" \
     "$source_root/sovagrid-agent/deploy/sovagrid-terminal-control.socket" || die 'terminal broker systemd units are invalid'
+  if [[ ! -e /etc/sovagrid/.terminal-unit-managed-by-run-sh && ! -L /etc/sovagrid/.terminal-unit-managed-by-run-sh ]]; then
+    temporary=$(mktemp /etc/sovagrid/.terminal-unit-marker.XXXXXXXX)
+    chown root:root "$temporary"
+    chmod 0600 "$temporary"
+    installation_sync "$temporary"
+    mv -Tn -- "$temporary" /etc/sovagrid/.terminal-unit-managed-by-run-sh
+    [[ ! -e $temporary && ! -L $temporary ]] || die 'ownership marker appeared during preparation'
+    installation_sync /etc/sovagrid/.terminal-unit-managed-by-run-sh /etc/sovagrid
+  fi
   for unit in sovagrid-terminal-control.service sovagrid-terminal-control.socket; do
     destination=/etc/systemd/system/$unit
     [[ ! -L $destination ]] || die "$destination must not be a symlink"
@@ -1976,8 +2091,6 @@ if (( with_terminal )); then
     install -o root -g root -m 0644 "$source_root/sovagrid-agent/deploy/$unit" "$temporary"
     mv -Tf -- "$temporary" "$destination"
   done
-  touch /etc/sovagrid/.terminal-unit-managed-by-run-sh
-  chmod 0600 /etc/sovagrid/.terminal-unit-managed-by-run-sh
 fi
 if (( with_journal )); then
   systemd-analyze verify "$source_root/sovagrid-agent/deploy/sovagrid-journal-control.service" \
@@ -2029,9 +2142,16 @@ PY
 fi
 unit=/etc/systemd/system/sovagrid-agent.service
 marker=/etc/sovagrid/.agent-unit-managed-by-run-sh
+if [[ ! -e $marker && ! -L $marker ]]; then
+  temporary=$(mktemp /etc/sovagrid/.agent-unit-marker.XXXXXXXX)
+  chown root:root "$temporary"
+  chmod 0600 "$temporary"
+  installation_sync "$temporary"
+  mv -Tn -- "$temporary" "$marker"
+  [[ ! -e $temporary && ! -L $temporary ]] || die 'ownership marker appeared during preparation'
+  installation_sync "$marker" /etc/sovagrid
+fi
 install -o root -g root -m 0644 "$source_root/sovagrid-agent/deploy/sovagrid-agent.service" "$unit"
-touch "$marker"
-chmod 0600 "$marker"
 systemctl daemon-reload
 if (( with_containers )); then
   systemctl enable --now sovagrid-container-inventory.timer
@@ -2089,9 +2209,6 @@ PY
       die "Agent user must not have broad $broad_group access"
     fi
   done
-  touch /etc/sovagrid/.journal-managed-by-run-sh
-  chown root:root /etc/sovagrid/.journal-managed-by-run-sh
-  chmod 0600 /etc/sovagrid/.journal-managed-by-run-sh
 fi
 if (( terminal_requested || files_requested || journal_requested || journal_disable_requested )); then
   # Enable Agent polling only after the optional local facilities are ready.

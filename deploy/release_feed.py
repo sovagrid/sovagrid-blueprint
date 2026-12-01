@@ -72,6 +72,22 @@ class LayoutObservation(TypedDict):
     restore_pending: bool
 
 
+class FeedAttempt(TypedDict):
+    format: int
+    key_id: str
+    key_sha256: str
+    layout: str
+    release: FeedRelease
+    created_at: int
+
+
+class FeedOperation(TypedDict):
+    state: str
+    updated_at: int | None
+    error: str | None
+    retry_available: bool
+
+
 class FeedStatusFields(TypedDict):
     format: int
     channel: str
@@ -88,10 +104,15 @@ class FeedStatusFields(TypedDict):
 
 class FeedStatus(FeedStatusFields, total=False):
     state_revision: str
+    operation: FeedOperation
 
 
 CONFIG = Path("/etc/sovagrid/release-feed.json")
 STATE = Path("/var/lib/sovagrid/release-feed-state.json")
+ATTEMPT = Path("/var/lib/sovagrid/release-feed-attempt.json")
+HEALTH = Path("/var/lib/sovagrid/release-feed-status.json")
+AUTO_STATUS = Path("/var/lib/sovagrid/auto-update-status.json")
+HUB_ONLY_AUTO_STATUS = Path("/var/lib/sovagrid/hub-only-update-status.json")
 LOCK = Path("/var/lib/sovagrid/.release-feed.lock")
 CANDIDATES = Path("/opt/sovagrid-candidates")
 WORKER = Path(__file__).with_name("remote_update_worker.py")
@@ -141,6 +162,12 @@ SYSTEMD_UNITS = Path("/etc/systemd/system")
 SYSTEMCTL = "/usr/bin/systemctl"
 MANAGED_MARKER = Path("/var/lib/sovagrid/.release-feed-units-managed-by-run-sh")
 MANAGED_MARKER_CONTENT = b"SOVAGRID_RELEASE_FEED_UNITS_V1\n"
+OPERATION_STATES = frozenset({"idle", "armed", "deferred_busy", "applied", "expired",
+                              "needs_attention", "failed"})
+OPERATION_ERRORS = frozenset({"FEED_UNAVAILABLE", "INVALID_FEED", "UNCONFIGURED_TRUST",
+    "STATE_CHANGED", "CANDIDATE_ACTIVE", "AUTO_UPDATE_UNAVAILABLE", "AUTO_UPDATE_REFUSED",
+    "STAGING_FAILED", "REPLAY_OR_DOWNGRADE", "ARM_NOT_CONFIRMED", "UPDATE_FAILED",
+    "EXPIRED", "OPERATION_FAILED"})
 INSTALLED_MANIFEST = Path("/opt/sovagrid-src/sovagrid-bundle.json")
 MANUAL_POLICY = Path("/etc/sovagrid/auto-update.json")
 HUB_ONLY_MANUAL_POLICY = Path("/etc/sovagrid-hub/hub-only-auto-update.json")
@@ -824,6 +851,121 @@ def _digest(raw: bytes | None) -> str | None:
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
 
+def _optional_state(path: Path) -> bytes | None:
+    if not path.parent.exists():
+        return None
+    return _private_file(path, optional=True, limit=4096)
+
+
+def _attempt(raw: bytes | None) -> FeedAttempt | None:
+    if raw is None:
+        return None
+    value = _json(raw)
+    if (not isinstance(value, dict) or set(value) != {
+            "format", "key_id", "key_sha256", "layout", "release", "created_at"} or
+            type(value["format"]) is not int or value["format"] != 1 or
+            not isinstance(value["key_id"], str) or KEY_ID.fullmatch(value["key_id"]) is None or
+            not isinstance(value["layout"], str) or value["layout"] not in LAYOUTS or
+            type(value["created_at"]) is not int or value["created_at"] <= 0):
+        raise Refused("INVALID_ATTEMPT")
+    sha(value["key_sha256"])
+    release = value["release"]
+    if (not isinstance(release, dict) or set(release) != {"sequence", "version",
+            "from_manifest_sha256", "to_manifest_sha256", "archive_sha256", "archive_size"} or
+            type(release["sequence"]) is not int or not 0 < release["sequence"] < 2**63 or
+            type(release["archive_size"]) is not int or not 0 < release["archive_size"] <= MAX_ARCHIVE):
+        raise Refused("INVALID_ATTEMPT")
+    version(release["version"])
+    for name in ("from_manifest_sha256", "to_manifest_sha256", "archive_sha256"):
+        sha(release[name])
+    if release["from_manifest_sha256"] == release["to_manifest_sha256"]:
+        raise Refused("INVALID_ATTEMPT")
+    return cast(FeedAttempt, value)
+
+
+def _retry_matches(attempt: FeedAttempt | None, config: Subscription | None,
+                   ledger: FeedLedger, current: str | None, layout: str,
+                   policy_active: bool) -> bool:
+    if attempt is None or config is None or policy_active:
+        return False
+    public = TRUST_ANCHORS.get(config["key_id"])
+    release = attempt["release"]
+    return (isinstance(public, bytes) and len(public) == 32 and
+            attempt["key_id"] == config["key_id"] and
+            attempt["key_sha256"] == hashlib.sha256(ED25519_SPKI_PREFIX + public).hexdigest() and
+            attempt["layout"] == config["layout"] == layout and
+            current == release["from_manifest_sha256"] and
+            ledger["highest_sequence"] == release["sequence"] and
+            ledger["highest_version"] == release["version"])
+
+
+def _save_health(state: str, error: str | None = None) -> None:
+    _atomic_private(HEALTH, {"format": 1, "state": state, "updated_at": int(time.time()),
+                            "error": error})
+
+
+def _failure_code(error: Refused) -> str:
+    code = str(error)
+    if code in OPERATION_ERRORS:
+        return code
+    if code in {"DOWNLOAD_FAILED", "INVALID_RESPONSE", "INVALID_RESPONSE_SIZE"}:
+        return "FEED_UNAVAILABLE"
+    if code.startswith("INVALID_") or code in {"NO_COMPATIBLE_RELEASE", "UNSAFE_URL"}:
+        return "INVALID_FEED"
+    return "OPERATION_FAILED"
+
+
+def _operation(health_raw: bytes | None, auto_raw: bytes | None, attempt: FeedAttempt | None,
+               retry_available: bool, current: str | None) -> FeedOperation:
+    result: FeedOperation = {"state": "idle", "updated_at": None, "error": None,
+                             "retry_available": retry_available}
+    if attempt:
+        result.update({"state": "needs_attention", "updated_at": attempt["created_at"],
+                       "error": "ARM_NOT_CONFIRMED"})
+    if health_raw is not None:
+        health = _json(health_raw)
+        if (not isinstance(health, dict) or set(health) != {"format", "state", "updated_at", "error"} or
+                type(health["format"]) is not int or health["format"] != 1 or
+                not isinstance(health["state"], str) or health["state"] not in OPERATION_STATES or
+                type(health["updated_at"]) is not int or health["updated_at"] < 0 or
+                (health["error"] is not None and (not isinstance(health["error"], str) or
+                    health["error"] not in OPERATION_ERRORS))):
+            raise Refused("INVALID_OPERATION")
+        if health["updated_at"] >= (result["updated_at"] or 0):
+            result.update({"state": health["state"], "updated_at": health["updated_at"], "error": health["error"]})
+    if auto_raw is not None:
+        automatic = _json(auto_raw)
+        if (not isinstance(automatic, dict) or set(automatic) != {"format", "state", "updated_at",
+                "archive_sha256", "expected_current_manifest", "detail"} or
+                type(automatic["format"]) is not int or automatic["format"] != 1 or
+                not isinstance(automatic["state"], str) or
+                automatic["state"] not in OPERATION_STATES | {"disabled"} or
+                type(automatic["updated_at"]) is not int or automatic["updated_at"] < 0 or
+                not isinstance(automatic["detail"], str) or len(automatic["detail"]) > 160):
+            raise Refused("INVALID_OPERATION")
+        for field in ("archive_sha256", "expected_current_manifest"):
+            if automatic[field] is not None:
+                sha(automatic[field])
+        matches = not attempt or (
+            automatic["archive_sha256"] == attempt["release"]["archive_sha256"] and
+            automatic["expected_current_manifest"] == attempt["release"]["from_manifest_sha256"])
+        # A previous timer success must never hide a later feed/arm failure.
+        newer = automatic["updated_at"] > (result["updated_at"] or 0)
+        same_success = (automatic["updated_at"] == result["updated_at"] and
+                        (health_raw is None or result["error"] is None))
+        if matches and (newer or same_success):
+            phase = automatic["state"]
+            unapplied_disarm = (phase == "disabled" and attempt is not None and
+                                current == attempt["release"]["from_manifest_sha256"])
+            result.update({"state": "needs_attention" if unapplied_disarm else
+                               "idle" if phase == "disabled" else phase,
+                           "updated_at": automatic["updated_at"],
+                           "error": "ARM_NOT_CONFIRMED" if unapplied_disarm else
+                               "EXPIRED" if phase == "expired" else
+                               "UPDATE_FAILED" if phase in {"needs_attention", "failed"} else None})
+    return result
+
+
 def _snapshot() -> FeedStatus:
     """Read-only optimistic preview; a mutation rechecks it under the root lock."""
     require_root()
@@ -846,6 +988,10 @@ def _snapshot() -> FeedStatus:
                     for path in (MANUAL_POLICY, HUB_ONLY_MANUAL_POLICY)}
     manifest_bytes = _root_owned_file(INSTALLED_MANIFEST, limit=512 * 1024)
     layout = _layout_observation()
+    attempt_bytes = _optional_state(ATTEMPT)
+    attempt = _attempt(attempt_bytes)
+    health_bytes = _optional_state(HEALTH)
+    auto_bytes = _optional_state(HUB_ONLY_AUTO_STATUS if layout["layout"] == "hub_only" else AUTO_STATUS)
     anchors = {key_id: hashlib.sha256(ED25519_SPKI_PREFIX + key).hexdigest()
                for key_id, key in sorted(TRUST_ANCHORS.items()) if isinstance(key, bytes) and len(key) == 32}
     if layout["layout"] not in LAYOUTS or (config and config["layout"] != layout["layout"]):
@@ -856,8 +1002,13 @@ def _snapshot() -> FeedStatus:
               "timer_enabled": timer_enabled, "timer_active": timer_active,
               "manual_candidate_active": any(raw is not None for raw in manual_bytes.values()),
               "installed_manifest_sha256": _digest(manifest_bytes), "ledger": ledger}
+    report["operation"] = _operation(health_bytes, auto_bytes, attempt, _retry_matches(
+        attempt, config, ledger, report["installed_manifest_sha256"], layout["layout"],
+        report["manual_candidate_active"]), report["installed_manifest_sha256"])
     revision_input = {**report, "layout_state": layout, "config_sha256": _digest(config_bytes),
                       "ledger_sha256": _digest(ledger_bytes),
+                      "attempt_sha256": _digest(attempt_bytes),
+                      "health_sha256": _digest(health_bytes), "auto_status_sha256": _digest(auto_bytes),
                       "marker_sha256": _digest(marker_bytes),
                       "manual_policy_sha256": {name: _digest(raw) for name, raw in manual_bytes.items()},
                       "unit_sha256": {name: _digest(raw) for name, raw in unit_bytes.items()}}
@@ -866,9 +1017,12 @@ def _snapshot() -> FeedStatus:
     return report
 
 
-def status() -> None:
+def status(*, include_operation: bool = False) -> None:
     """Machine-readable, local-only status without writing any files."""
-    print(json.dumps(_snapshot(), sort_keys=True))
+    report = _snapshot()
+    if not include_operation:
+        report.pop("operation", None)
+    print(json.dumps(report, sort_keys=True))
 
 
 def _check_expected_state(expected_state: str | None) -> None:
@@ -910,7 +1064,18 @@ def enable(key_id: str | None = None, *, expected_state: str | None = None) -> N
         raw = fetch_small(FEED_URL, FEED_HOSTS, MAX_FEED)
         signature = fetch_small(FEED_URL + ".sig", FEED_HOSTS, 64)
         manifest = validate_manifest(raw, signature, key_id, ledger)
-        select_release(manifest, current, ledger)
+        try:
+            select_release(manifest, current, ledger)
+        except Refused as exc:
+            # Restoring a subscription is separate from rearming a consumed
+            # target. Only our durable exact proof permits this opt-in review.
+            proof = _attempt(_optional_state(ATTEMPT))
+            reviewed_config: Subscription = {"format": 1, "channel": "stable", "enabled": True,
+                                              "key_id": key_id, "layout": selected}
+            if (str(exc) != "REPLAY_OR_DOWNGRADE" or not _retry_matches(
+                    proof, reviewed_config, ledger, current, selected, existing_policy()) or
+                    proof is None or proof["release"] not in manifest["releases"]):
+                raise
         with layout_guard(selected):
             _check_expected_state(expected_state)
             if current_manifest(selected) != current:
@@ -951,42 +1116,108 @@ def disable(*, expected_state: str | None = None) -> None:
 
 def poll() -> None:
     with exclusive():
+        try:
+            _poll()
+        except Refused as exc:
+            _save_health("failed", _failure_code(exc))
+            raise
+
+
+def _poll() -> None:
+    selected = _require_layout()
+    config = configuration()
+    _require_layout(config["layout"])
+    if existing_policy():
+        print("SG_RELEASE_FEED:ONE_CANDIDATE_ACTIVE")
+        return
+    with layout_guard(selected):
+        current = current_manifest(selected)
+    ledger = state()
+    raw = fetch_small(FEED_URL, FEED_HOSTS, MAX_FEED)
+    signature = fetch_small(FEED_URL + ".sig", FEED_HOSTS, 64)
+    manifest = validate_manifest(raw, signature, config["key_id"], ledger)
+    release = select_release(manifest, current, ledger)
+    _require_layout(selected)
+    if release is None:
+        _atomic_private(STATE, {**ledger, "highest_issued_at": manifest["issued_at"],
+                                "last_seen_at": int(time.time())})
+        _save_health("idle")
+        print("SG_RELEASE_FEED:CURRENT")
+        return
+    if selected == "full":
+        stage_candidate(release, current)
+    else:
+        stage_candidate(release, current, layout=selected)
+    _require_layout(selected)
+    # Record the complete verified target before consuming the sequence.
+    # It is recovery evidence, never automatic permission to replay.
+    proof: FeedAttempt = {"format": 1, "key_id": config["key_id"],
+        "key_sha256": hashlib.sha256(ED25519_SPKI_PREFIX + TRUST_ANCHORS[config["key_id"]]).hexdigest(),
+        "layout": selected, "release": release, "created_at": int(time.time())}
+    _atomic_private(ATTEMPT, proof)
+    # Consume the sequence durably before allowing the existing timer to
+    # act. A crash or failed arm can require operator review, but cannot
+    # leave an armed unattended update without its anti-replay record.
+    _atomic_private(STATE, {"format": 1, "highest_sequence": release["sequence"],
+                            "highest_version": release["version"],
+                            "highest_issued_at": manifest["issued_at"],
+                            "last_seen_at": int(time.time())})
+    if selected == "full":
+        arm_candidate(release, current)
+    else:
+        arm_candidate(release, current, layout=selected)
+    _save_health("armed")
+    print("SG_RELEASE_FEED:ARMED:" + release["version"])
+
+
+def retry(*, expected_state: str | None = None) -> None:
+    """Rearm only a fresh signed copy of the exact root-recorded target."""
+    if expected_state is None:
+        raise Refused("INVALID_EXPECTED_STATE")
+    with exclusive():
+        _check_expected_state(expected_state)
         selected = _require_layout()
         config = configuration()
         _require_layout(config["layout"])
         if existing_policy():
-            print("SG_RELEASE_FEED:ONE_CANDIDATE_ACTIVE")
-            return
+            raise Refused("CANDIDATE_ACTIVE")
+        proof = _attempt(_optional_state(ATTEMPT))
+        ledger = state()
         with layout_guard(selected):
             current = current_manifest(selected)
-        ledger = state()
+        if not _retry_matches(proof, config, ledger, current, selected, False) or proof is None:
+            raise Refused("RETRY_NOT_AVAILABLE")
         raw = fetch_small(FEED_URL, FEED_HOSTS, MAX_FEED)
         signature = fetch_small(FEED_URL + ".sig", FEED_HOSTS, 64)
         manifest = validate_manifest(raw, signature, config["key_id"], ledger)
-        release = select_release(manifest, current, ledger)
-        _require_layout(selected)
-        if release is None:
-            _atomic_private(STATE, {**ledger, "highest_issued_at": manifest["issued_at"],
-                                    "last_seen_at": int(time.time())})
-            print("SG_RELEASE_FEED:CURRENT")
-            return
+        release = proof["release"]
+        if release not in manifest["releases"]:
+            raise Refused("RETRY_NOT_AVAILABLE")
+        # Network and staging can take time. Invalidate the review again before
+        # and after staging, then let the existing arm helper enforce its locks.
+        _check_expected_state(expected_state)
+        if existing_policy():
+            raise Refused("CANDIDATE_ACTIVE")
         if selected == "full":
             stage_candidate(release, current)
         else:
             stage_candidate(release, current, layout=selected)
-        _require_layout(selected)
-        # Consume the sequence durably before allowing the existing timer to
-        # act. A crash or failed arm can require operator review, but cannot
-        # leave an armed unattended update without its anti-replay record.
-        _atomic_private(STATE, {"format": 1, "highest_sequence": release["sequence"],
-                                "highest_version": release["version"],
-                                "highest_issued_at": manifest["issued_at"],
-                                "last_seen_at": int(time.time())})
-        if selected == "full":
-            arm_candidate(release, current)
-        else:
-            arm_candidate(release, current, layout=selected)
-        print("SG_RELEASE_FEED:ARMED:" + release["version"])
+        _check_expected_state(expected_state)
+        with layout_guard(selected):
+            if current_manifest(selected) != current:
+                raise Refused("STATE_CHANGED")
+        _atomic_private(STATE, {**ledger, "highest_issued_at": manifest["issued_at"],
+                                "last_seen_at": max(ledger["last_seen_at"], int(time.time()))})
+        try:
+            if selected == "full":
+                arm_candidate(release, current)
+            else:
+                arm_candidate(release, current, layout=selected)
+        except Refused as exc:
+            _save_health("failed", _failure_code(exc))
+            raise
+        _save_health("armed")
+        print("SG_RELEASE_FEED:RETRY_ARMED")
 
 
 def main(args: list[str]) -> int:
@@ -995,9 +1226,11 @@ def main(args: list[str]) -> int:
             poll()
         elif args == ["status"]:
             status()
+        elif args == ["status", "--include-operation"]:
+            status(include_operation=True)
         elif args == ["disarm"]:
             disable()
-        elif args and args[0] in ("enable", "disable"):
+        elif args and args[0] in ("enable", "disable", "retry"):
             action = args[0]
             parts = args[1:]
             expected_state = None
@@ -1010,6 +1243,8 @@ def main(args: list[str]) -> int:
                 enable(parts[0] if parts else None, expected_state=expected_state)
             elif action == "disable" and not parts:
                 disable(expected_state=expected_state)
+            elif action == "retry" and not parts:
+                retry(expected_state=expected_state)
             else:
                 raise Refused("ARGS")
         else:

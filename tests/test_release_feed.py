@@ -114,6 +114,10 @@ class SignedFeed(unittest.TestCase):
             mock.patch.object(feed, "TRUST_ANCHORS", {"fixture-key": self.public}),
             mock.patch.object(feed, "CONFIG", root / "release-feed.json"),
             mock.patch.object(feed, "STATE", root / "release-feed-state.json"),
+            mock.patch.object(feed, "ATTEMPT", root / "release-feed-attempt.json"),
+            mock.patch.object(feed, "HEALTH", root / "release-feed-status.json"),
+            mock.patch.object(feed, "AUTO_STATUS", root / "auto-update-status.json"),
+            mock.patch.object(feed, "HUB_ONLY_AUTO_STATUS", root / "hub-only-update-status.json"),
             mock.patch.object(feed, "LOCK", root / ".release-feed.lock"),
             mock.patch.object(feed, "CANDIDATES", root / "candidates"),
             mock.patch.object(feed, "SYSTEMD_UNITS", root / "units"),
@@ -268,6 +272,7 @@ class SignedFeed(unittest.TestCase):
             with self.assertRaisesRegex(feed.Refused, "UNCONFIGURED_TRUST"):
                 feed.poll()
             fetch.assert_not_called()
+            reviewed = feed._snapshot()
             feed.disable(expected_state=reviewed["state_revision"])
         self.assertFalse(feed.CONFIG.exists())
 
@@ -395,7 +400,7 @@ class SignedFeed(unittest.TestCase):
             report = feed._snapshot()
         self.assertEqual(set(report), {"format", "channel", "enabled", "key_id", "available_keys",
             "timer_installed", "timer_enabled", "timer_active", "manual_candidate_active",
-            "installed_manifest_sha256", "ledger", "state_revision"})
+            "installed_manifest_sha256", "ledger", "state_revision", "operation"})
         with mock.patch.object(feed, "fetch_small", side_effect=[raw, signature]), \
              mock.patch.object(feed, "_worker", return_value=self.hub_preview()), \
              mock.patch.object(feed, "stage_candidate") as stage, \
@@ -769,6 +774,221 @@ class SignedFeed(unittest.TestCase):
             with self.assertRaisesRegex(feed.Refused, "AUTO_UPDATE_REFUSED"):
                 feed.poll()
         self.assertEqual(feed.state()["highest_sequence"], 1)
+
+    def fail_arm(self, *, layout="full"):
+        if layout == "hub_only":
+            self.hub_only_fixture()
+            feed._atomic_private(feed.CONFIG, {**feed.configuration(), "layout": layout})
+        current = hashlib.sha256(feed.INSTALLED_MANIFEST.read_bytes()).hexdigest()
+        self.release["from_manifest_sha256"] = current
+        raw, signature = self.sign()
+        def fail(*_args, **_kwargs):
+            self.assertEqual(feed.state()["highest_sequence"], self.release["sequence"])
+            self.assertEqual(feed._attempt(feed.ATTEMPT.read_bytes())["release"], self.release)
+            self.assertEqual(feed.ATTEMPT.stat().st_mode & 0o777, 0o600)
+            raise feed.Refused("AUTO_UPDATE_REFUSED")
+        with mock.patch.object(feed, "fetch_small", side_effect=[raw, signature]), \
+             mock.patch.object(feed, "current_manifest", return_value=current), \
+             mock.patch.object(feed, "stage_candidate"), \
+             mock.patch.object(feed, "arm_candidate", side_effect=fail):
+            with self.assertRaisesRegex(feed.Refused, "AUTO_UPDATE_REFUSED"):
+                feed.poll()
+        return raw, signature, current
+
+    @contextlib.contextmanager
+    def recovery_view(self):
+        with mock.patch.object(feed, "_systemctl", return_value=subprocess.CompletedProcess([], 0)), \
+             mock.patch.object(feed, "current_manifest", side_effect=lambda *_: hashlib.sha256(
+                 feed.INSTALLED_MANIFEST.read_bytes()).hexdigest()):
+            yield
+
+    def test_failed_arm_is_visible_and_only_explicit_exact_retry_can_rearm(self) -> None:
+        for layout in ("full", "hub_only"):
+            with self.subTest(layout=layout):
+                raw, signature, current = self.fail_arm(layout=layout)
+                before = feed.state()
+                with self.recovery_view():
+                    report = feed._snapshot()
+                    self.assertEqual(report["operation"]["state"], "failed")
+                    self.assertEqual(report["operation"]["error"], "AUTO_UPDATE_REFUSED")
+                    self.assertTrue(report["operation"]["retry_available"])
+                    with mock.patch.object(feed, "fetch_small", side_effect=[raw, signature]), \
+                         mock.patch.object(feed, "stage_candidate") as stage, \
+                         mock.patch.object(feed, "arm_candidate") as arm:
+                        feed.retry(expected_state=report["state_revision"])
+                    if layout == "full":
+                        stage.assert_called_once_with(self.release, current)
+                        arm.assert_called_once_with(self.release, current)
+                    else:
+                        stage.assert_called_once_with(self.release, current, layout=layout)
+                        arm.assert_called_once_with(self.release, current, layout=layout)
+                after = feed.state()
+                self.assertEqual(after["highest_sequence"], before["highest_sequence"])
+                self.assertEqual(after["highest_version"], before["highest_version"])
+                self.assertGreaterEqual(after["highest_issued_at"], before["highest_issued_at"])
+                feed.STATE.unlink(); feed.ATTEMPT.unlink(); feed.HEALTH.unlink()
+
+    def test_poll_cannot_automatically_rearm_a_proven_consumed_release(self):
+        raw, signature, _ = self.fail_arm()
+        with self.recovery_view(), \
+             mock.patch.object(feed, "fetch_small", side_effect=[raw, signature]), \
+             mock.patch.object(feed, "stage_candidate") as stage, \
+             mock.patch.object(feed, "arm_candidate") as arm:
+            with self.assertRaisesRegex(feed.Refused, "REPLAY_OR_DOWNGRADE"):
+                feed.poll()
+            self.assertTrue(feed._snapshot()["operation"]["retry_available"])
+        stage.assert_not_called(); arm.assert_not_called()
+
+    def test_retry_rejects_changed_signed_target_and_expired_or_invalid_feed(self):
+        raw, signature, _ = self.fail_arm()
+        for field, altered in (("archive_sha256", "e" * 64), ("archive_size", 99),
+                               ("to_manifest_sha256", "e" * 64), ("version", "0.3.11"),
+                               ("sequence", 2)):
+            changed = {**self.manifest, "releases": [{**self.release, field: altered}]}
+            bad_raw, bad_signature = self.sign(changed)
+            with self.subTest(field=field), self.recovery_view():
+                reviewed = feed._snapshot()["state_revision"]
+                with mock.patch.object(feed, "fetch_small", side_effect=[bad_raw, bad_signature]), \
+                     mock.patch.object(feed, "stage_candidate") as stage, \
+                     mock.patch.object(feed, "arm_candidate") as arm:
+                    with self.assertRaisesRegex(feed.Refused, "RETRY_NOT_AVAILABLE"):
+                        feed.retry(expected_state=reviewed)
+                stage.assert_not_called(); arm.assert_not_called()
+        expired, expired_signature = self.sign({**self.manifest, "expires_at": self.now - 1})
+        for payload, sig, error in ((raw, bytes(64), "INVALID_SIGNATURE"),
+                                    (expired, expired_signature, "INVALID_MANIFEST_TIME")):
+            with self.recovery_view(), mock.patch.object(feed, "fetch_small", side_effect=[payload, sig]), \
+                 mock.patch.object(feed, "arm_candidate") as arm:
+                with self.assertRaisesRegex(feed.Refused, error):
+                    feed.retry(expected_state=feed._snapshot()["state_revision"])
+            arm.assert_not_called()
+
+    def test_retry_rejects_legacy_missing_proof_changed_key_source_and_policy(self):
+        self.fail_arm()
+        saved = feed.ATTEMPT.read_bytes()
+        for case in ("missing", "key", "source", "policy", "ledger", "layout"):
+            with self.subTest(case=case), self.recovery_view(), contextlib.ExitStack() as changes:
+                if case == "missing": feed.ATTEMPT.unlink()
+                if case == "key": changes.enter_context(mock.patch.object(feed, "TRUST_ANCHORS", {"fixture-key": b"x" * 32}))
+                if case == "source": feed.INSTALLED_MANIFEST.write_bytes(b"changed installation")
+                if case == "policy": feed._atomic_private(feed.MANUAL_POLICY, {"format": 1})
+                if case == "ledger": feed._atomic_private(feed.STATE, {**feed.state(), "highest_sequence": 2})
+                if case == "layout": feed._atomic_private(feed.CONFIG, {**feed.configuration(), "layout": "hub_only"})
+                report = feed._snapshot()
+                self.assertFalse(report["operation"]["retry_available"])
+                with mock.patch.object(feed, "fetch_small") as fetch, mock.patch.object(feed, "arm_candidate") as arm:
+                    with self.assertRaisesRegex(feed.Refused, "RETRY_NOT_AVAILABLE|CANDIDATE_ACTIVE|STATE_CHANGED"):
+                        feed.retry(expected_state=report["state_revision"])
+                fetch.assert_not_called(); arm.assert_not_called()
+                feed.ATTEMPT.write_bytes(saved); feed.ATTEMPT.chmod(0o600)
+                feed.INSTALLED_MANIFEST.write_bytes(b'{"fixture":"installed"}\n')
+                feed.MANUAL_POLICY.unlink(missing_ok=True)
+                feed._atomic_private(feed.STATE, {**feed.state(), "highest_sequence": 1})
+                feed._atomic_private(feed.CONFIG, {**feed.configuration(), "layout": "full"})
+
+    def test_unsafe_attempt_and_stale_review_refuse_before_fetch_or_arm(self):
+        self.fail_arm()
+        with self.recovery_view():
+            reviewed = feed._snapshot()["state_revision"]
+            feed._save_health("failed", "STATE_CHANGED")
+            with mock.patch.object(feed, "fetch_small") as fetch, mock.patch.object(feed, "arm_candidate") as arm:
+                with self.assertRaisesRegex(feed.Refused, "STATE_CHANGED"):
+                    feed.retry(expected_state=reviewed)
+            fetch.assert_not_called(); arm.assert_not_called()
+            for case in ("permissions", "symlink", "hardlink", "malformed"):
+                saved = feed.ATTEMPT.read_bytes()
+                with self.subTest(case=case):
+                    if case == "permissions": feed.ATTEMPT.chmod(0o644)
+                    if case == "symlink":
+                        target = feed.ATTEMPT.with_suffix(".target")
+                        target.write_bytes(saved); target.chmod(0o600)
+                        feed.ATTEMPT.unlink(); feed.ATTEMPT.symlink_to(target)
+                    if case == "hardlink": os.link(feed.ATTEMPT, feed.ATTEMPT.with_suffix(".link"))
+                    if case == "malformed": feed.ATTEMPT.write_text('{"layout":[]}')
+                    with mock.patch.object(feed, "fetch_small") as fetch:
+                        with self.assertRaises(feed.Refused):
+                            feed.retry(expected_state=reviewed)
+                    fetch.assert_not_called()
+                    feed.ATTEMPT.unlink()
+                    feed.ATTEMPT.with_suffix(".link").unlink(missing_ok=True)
+                    feed.ATTEMPT.write_bytes(saved); feed.ATTEMPT.chmod(0o600)
+
+    def test_reenable_exact_failed_attempt_restores_subscription_without_rearming(self):
+        raw, signature, _ = self.fail_arm()
+        with self.recovery_view():
+            feed.disable(expected_state=feed._snapshot()["state_revision"])
+            with mock.patch.object(feed, "fetch_small", side_effect=[raw, signature]), \
+                 mock.patch.object(feed, "_managed_units_installed", return_value=True), \
+                 mock.patch.object(feed, "stage_candidate") as stage, mock.patch.object(feed, "arm_candidate") as arm:
+                feed.enable("fixture-key", expected_state=feed._snapshot()["state_revision"])
+            stage.assert_not_called(); arm.assert_not_called()
+            self.assertTrue(feed._snapshot()["operation"]["retry_available"])
+
+    def test_health_is_bounded_and_new_feed_failure_beats_older_timer_success(self):
+        self.fail_arm()
+        proof = feed._attempt(feed.ATTEMPT.read_bytes())
+        stamp = json.loads(feed.HEALTH.read_bytes())["updated_at"]
+        automatic = {"format": 1, "state": "applied", "updated_at": stamp - 1,
+            "archive_sha256": self.release["archive_sha256"],
+            "expected_current_manifest": self.release["from_manifest_sha256"],
+            "detail": "SECRET /private/path: subprocess output"}
+        with self.recovery_view():
+            for stamp_delta in (-1, 0):
+                feed._atomic_private(feed.AUTO_STATUS, {**automatic, "updated_at": stamp + stamp_delta})
+                report = feed._snapshot()
+                self.assertEqual(report["operation"]["state"], "failed")
+                self.assertNotIn("SECRET", json.dumps(report))
+            for phase in ("expired", "needs_attention", "deferred_busy", "applied", "armed"):
+                old = feed._snapshot()["state_revision"]
+                feed._atomic_private(feed.AUTO_STATUS, {**automatic, "state": phase, "updated_at": stamp + 1})
+                report = feed._snapshot()
+                self.assertEqual(report["operation"]["state"], phase)
+                self.assertNotEqual(report["state_revision"], old)
+                self.assertNotIn("SECRET", json.dumps(report))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as legacy:
+                feed.status()
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as extended:
+                self.assertEqual(feed.main(["status", "--include-operation"]), 0)
+            self.assertNotIn("operation", json.loads(legacy.getvalue()))
+            self.assertIn("operation", json.loads(extended.getvalue()))
+            self.assertEqual(json.loads(legacy.getvalue())["state_revision"], json.loads(extended.getvalue())["state_revision"])
+        self.assertIsNotNone(proof)
+
+    def test_disarming_accepted_unapplied_candidate_keeps_attention_visible(self):
+        for layout, filename, marker in (("full", "auto_update.py", "SG_UPDATE_PREFLIGHT:OK"),
+                                         ("hub_only", "hub_only_auto_update.py", "SG_HUB_ONLY_CANDIDATE:OK")):
+            with self.subTest(layout=layout), contextlib.ExitStack() as changes:
+                _, _, current = self.fail_arm(layout=layout)
+                spec = importlib.util.spec_from_file_location("disarm_recovery_" + layout, SCRIPT.with_name(filename))
+                automatic = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(automatic)
+                policy = feed.MANUAL_POLICY if layout == "full" else feed.HUB_ONLY_MANUAL_POLICY
+                status = feed.AUTO_STATUS if layout == "full" else feed.HUB_ONLY_AUTO_STATUS
+                for name, value in (("ROOT_UID", os.geteuid()), ("POLICY", policy),
+                                    ("STATUS", status), ("LOCK", policy.with_suffix(".lock"))):
+                    changes.enter_context(mock.patch.object(automatic, name, value))
+                changes.enter_context(mock.patch.object(automatic, "require_root"))
+                changes.enter_context(mock.patch.object(automatic, "_signed_layout_module", return_value=feed))
+                changes.enter_context(mock.patch.object(automatic, "worker", return_value=
+                    subprocess.CompletedProcess([], 0, marker + "\n", "")))
+                changes.enter_context(mock.patch.object(automatic.subprocess, "run", return_value=
+                    subprocess.CompletedProcess([], 0, "", "")))
+                automatic.arm(self.release["archive_sha256"], current, layout=layout)
+                feed._save_health("armed")
+                stamp = json.loads(feed.HEALTH.read_bytes())["updated_at"]
+                with mock.patch.object(automatic.time, "time", return_value=stamp + 2):
+                    automatic.disarm()
+                self.assertFalse(policy.exists())
+                self.assertEqual(json.loads(status.read_bytes())["state"], "disabled")
+                with self.recovery_view():
+                    report = feed._snapshot()
+                    self.assertTrue(report["enabled"])
+                    self.assertEqual(report["operation"], {"state": "needs_attention",
+                        "updated_at": stamp + 2, "error": "ARM_NOT_CONFIRMED", "retry_available": True})
+                    feed.ATTEMPT.unlink()
+                    self.assertEqual(feed._snapshot()["operation"]["state"], "idle")
+                feed.STATE.unlink(); feed.HEALTH.unlink(); status.unlink()
+
 
 
 if __name__ == "__main__":

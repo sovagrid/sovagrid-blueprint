@@ -84,6 +84,10 @@ class TrialWatchTests(unittest.TestCase):
         self.assertEqual(line(client), "")
         self.flags["lease"] = True
         self.assertTrue(server.closed.is_set())
+        # Peer EOF precedes the watcher closing its listening socket.
+        assert server.thread is not None
+        server.thread.join(timeout=2)
+        self.assertFalse(server.thread.is_alive())
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as retry:
             with self.assertRaises(OSError):
                 retry.connect(str(server.socket_path))
