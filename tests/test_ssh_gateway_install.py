@@ -35,7 +35,13 @@ class SSHGatewayInstall(unittest.TestCase):
         self.assertIn("cap_drop: [ALL]", gateway)
         self.assertIn("networks: [private]", gateway)
         self.assertNotIn("ports:", gateway)
-        self.assertNotIn("volumes:", gateway)
+        volumes = gateway.split("\n    volumes:\n", 1)[1].split("\n    networks:", 1)[0]
+        self.assertEqual([line.strip() for line in volumes.splitlines()], [
+            "- type: bind",
+            "source: /var/lib/sovagrid/.runtime-admission.lock",
+            "target: /run/sovagrid-runtime-admission.lock",
+            "read_only: true",
+        ])
 
 
 if __name__ == "__main__":
