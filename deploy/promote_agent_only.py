@@ -30,7 +30,15 @@ import time
 from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 import uuid
+from typing import TYPE_CHECKING, TypeVar, cast
+from collections.abc import Callable, Mapping
 
+if TYPE_CHECKING:
+    from deploy.local_operation_types import LocalOperations, LocalRecord
+    from deploy.promotion_types import ExternalSnapshot, FileStamp, LocalAPIReply, PromotionReply
+
+
+_Result = TypeVar("_Result")
 
 STATE_DIR = Path("/var/lib/sovagrid-promotion")
 SOVAGRID_MIN_PYTHON = '3.10'
@@ -164,7 +172,7 @@ def _additional_reverse_tunnels(systemd_dir: Path = Path("/etc/systemd/system"))
     return found
 
 
-def runtime_supported():
+def runtime_supported() -> bool:
     if sys.platform != 'linux' or sys.version_info < tuple(map(int, SOVAGRID_MIN_PYTHON.split('.'))) or not Path('/proc/self').is_dir() or not Path('/run/systemd/system').is_dir():
         return False
     try:
@@ -183,11 +191,11 @@ def runtime_supported():
     except (OSError, subprocess.TimeoutExpired):
         return False
 
-def capture_external(*, check_runtime: bool = True) -> dict:
+def capture_external(*, check_runtime: bool = True) -> ExternalSnapshot:
     """Snapshot public hashes/metadata only; never serialize a token."""
     need(os.geteuid() == 0, "Root authority is required")
     need(runtime_supported(), 'Linux, Python and active systemd are required')
-    files = {}
+    files: dict[str, FileStamp] = {}
     tracked = CRITICAL + tuple(name for name in OPTIONAL_CRITICAL
                                if Path(name).exists() or Path(name).is_symlink())
     for name in tracked:
@@ -217,7 +225,7 @@ def capture_external(*, check_runtime: bool = True) -> dict:
                            "mode": stat.S_IMODE(info.st_mode)}, "units": units}
 
 
-def _external_matches(current: dict, baseline: dict) -> bool:
+def _external_matches(current: object, baseline: object) -> bool:
     """Accept legacy absent optional units without weakening active guards."""
     if current == baseline:
         return True
@@ -235,16 +243,16 @@ def _external_matches(current: dict, baseline: dict) -> bool:
                                     if name not in absent}} == current
 
 
-def _private_json(path: Path) -> dict:
+def _private_json(path: Path) -> dict[str, object]:
     raw = _read_regular(path, 32768)
     info = path.lstat()
     need(stat.S_IMODE(info.st_mode) == 0o600, "Promotion journal must be root-only")
     value = json.loads(raw)
     need(isinstance(value, dict), "Promotion journal is invalid")
-    return value
+    return cast(dict[str, object], value)
 
 
-def _save_private(path: Path, value: dict) -> None:
+def _save_private(path: Path, value: object) -> None:
     raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
     need(len(raw) <= 32768, "Promotion journal is too large")
     STATE_DIR.mkdir(mode=0o700, exist_ok=True)
@@ -273,10 +281,10 @@ def _pin() -> str | None:
          value["protocol"] == 1 and
          isinstance(digest, str) and HEX_SHA256.fullmatch(digest) is not None,
          "Promotion package pin is invalid")
-    return digest
+    return cast(str, digest)
 
 
-def prepare(*, manifest_sha256: str | None = None) -> dict:
+def prepare(*, manifest_sha256: str | None = None) -> PromotionReply:
     if manifest_sha256 is not None:
         need(isinstance(manifest_sha256, str) and HEX_SHA256.fullmatch(manifest_sha256) is not None,
              "A canonical manifest SHA-256 is required")
@@ -310,6 +318,7 @@ def _source_manifest_sha256() -> str:
          manifest.get("format") == 1 and isinstance(hashes, dict) and
          1 <= len(hashes) <= 1024, "Candidate bundle manifest is invalid")
     expected = set()
+    hashes = cast(dict[str, str], hashes)
     for name, digest in hashes.items():
         need(isinstance(name, str) and len(name) <= 255 and not name.startswith("/") and
              len(name.split("/")) >= 2 and name.split("/")[0] in COMPONENTS and
@@ -319,7 +328,7 @@ def _source_manifest_sha256() -> str:
         expected.add(name)
     actual = set()
     total = 0
-    def walk_error(exc):
+    def walk_error(exc: OSError) -> None:
         raise PromotionError("Candidate bundle tree is unreadable") from exc
     directory_count = 0
     for parent, directories, files in os.walk(SOURCE, topdown=True, followlinks=False, onerror=walk_error):
@@ -363,7 +372,7 @@ def _local_artifacts() -> bool:
         *(Path("/etc/systemd/system") / name for name in LOCAL_TERMINAL_UNITS)))
 
 
-def _operations_record() -> dict:
+def _operations_record() -> LocalOperations:
     need(not LOCAL_OPERATIONS_PENDING.exists() and not LOCAL_OPERATIONS_PENDING.is_symlink(),
          "Local operations change needs recovery")
     need(not LOCAL_OPERATIONS.is_symlink(), "Local operations state is unsafe")
@@ -374,7 +383,7 @@ def _operations_record() -> dict:
          type(value["protocol"]) is int and value["protocol"] == 1 and
          type(value["terminal"]) is bool and type(value["files"]) is bool,
          "Local operations state is invalid")
-    return value
+    return cast("LocalOperations", value)
 
 
 def _local_hub_ready() -> bool:
@@ -386,19 +395,20 @@ def _local_hub_ready() -> bool:
     context = ssl.create_default_context(cafile=str(LOCAL_HUB_CA_STAGING))
     opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
     with opener.open("https://localhost:8767/healthz", timeout=3) as response:
-        return response.status == 200
+        return bool(response.status == 200)
 
 
 def _local_record(*, check_runtime: bool = True) -> str:
-    saved = _private_json(LOCAL)
+    raw_saved = _private_json(LOCAL)
     operations = _operations_record()
-    server_id = saved.get("server_id")
-    digest = saved.get("token_sha256")
-    need(set(saved) == {"protocol", "server_id", "token_sha256", "commands"} and
-         type(saved["protocol"]) is int and saved["protocol"] == 1 and isinstance(server_id, str) and
+    server_id = raw_saved.get("server_id")
+    digest = raw_saved.get("token_sha256")
+    need(set(raw_saved) == {"protocol", "server_id", "token_sha256", "commands"} and
+         type(raw_saved["protocol"]) is int and raw_saved["protocol"] == 1 and isinstance(server_id, str) and
          str(uuid.UUID(server_id)) == server_id and isinstance(digest, str) and
-         HEX_SHA256.fullmatch(digest) is not None and type(saved["commands"]) is bool,
+         HEX_SHA256.fullmatch(digest) is not None and type(raw_saved["commands"]) is bool,
          "Local Agent journal is invalid")
+    saved = cast("LocalRecord", raw_saved)
     group = grp.getgrnam(LOCAL_USER)
     user = pwd.getpwnam(LOCAL_USER)
     external = pwd.getpwnam("sovagrid")
@@ -456,12 +466,12 @@ def _local_record(*, check_runtime: bool = True) -> str:
         raise PromotionError("Local PTY broker is active without permission")
     if check_runtime:
         need(_unit_active(LOCAL_UNIT.name), "Local Agent service is inactive")
-    return server_id
+    return cast(str, server_id)
 
 
-def inspect() -> dict:
+def inspect() -> PromotionReply:
     """Return a fixed, secret-free resume state without changing host files."""
-    result = {"protocol": 1, "phase": "unknown", "external_agent_preserved": False,
+    result: PromotionReply = {"protocol": 1, "phase": "unknown", "external_agent_preserved": False,
               "baseline_sha256": None, "pinned_manifest_sha256": None,
               "source_manifest_sha256": None, "local_server_id": None,
               "reason_code": "UNSAFE_STATE"}
@@ -498,8 +508,7 @@ def inspect() -> dict:
     if not has_source:
         if has_hub or _hub_footprint() or _local_artifacts():
             return result
-        result.update(phase="prepared" if baseline is not None else "eligible",
-                      external_agent_preserved=True, reason_code=None)
+        result.update({'phase': "prepared" if baseline is not None else "eligible", 'external_agent_preserved': True, 'reason_code': None})
         return result
     if baseline is None:
         return result
@@ -515,7 +524,7 @@ def inspect() -> dict:
         if _hub_footprint() or _local_artifacts():
             result["reason_code"] = "HUB_PARTIAL"
             return result
-        result.update(phase="source_staged", external_agent_preserved=True, reason_code=None)
+        result.update({'phase': "source_staged", 'external_agent_preserved': True, 'reason_code': None})
         return result
     try:
         info = MANAGED_MARKER.lstat()
@@ -529,18 +538,18 @@ def inspect() -> dict:
         if _local_artifacts():
             result["reason_code"] = "LOCAL_PARTIAL"
             return result
-        result.update(phase="hub_installed", external_agent_preserved=True, reason_code=None)
+        result.update({'phase': "hub_installed", 'external_agent_preserved': True, 'reason_code': None})
         return result
     try:
         result["local_server_id"] = _local_record()
     except (OSError, ValueError, KeyError, PromotionError, subprocess.SubprocessError):
         result["reason_code"] = "LOCAL_PARTIAL"
         return result
-    result.update(phase="activated", external_agent_preserved=True, reason_code=None)
+    result.update({'phase': "activated", 'external_agent_preserved': True, 'reason_code': None})
     return result
 
 
-def _http(method: str, path: str, *, bearer: str | None = None, body: dict | None = None) -> tuple[int, dict]:
+def _http(method: str, path: str, *, bearer: str | None = None, body: Mapping[str, object] | None = None) -> tuple[int, LocalAPIReply]:
     need(path.startswith("/api/v1/") and "?" not in path and "#" not in path, "Invalid Hub API path")
     data = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
     headers = {"Accept": "application/json"}
@@ -552,12 +561,12 @@ def _http(method: str, path: str, *, bearer: str | None = None, body: dict | Non
     opener = build_opener(ProxyHandler({}))
     try:
         with opener.open(message, timeout=10) as reply:
-            return reply.status, json.loads(reply.read(16384))
+            return reply.status, cast("LocalAPIReply", json.loads(reply.read(16384)))
     except HTTPError as exc:
         raise PromotionError(f"Local Hub API refused {method} {path}: HTTP {exc.code}") from None
 
 
-def _with_admin(operation):
+def _with_admin(operation: Callable[[str], _Result]) -> _Result:
     # A host-root one-shot container mints a 60-second, single-use local Hub
     # grant. Neither an admin password nor the grant enters argv or a log.
     command = ["docker", "compose", "--env-file", "/etc/sovagrid/deploy.env", "-f",
@@ -620,7 +629,7 @@ def _replace_group_file(path: Path, old: bytes, new: bytes, gid: int) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _agent_source_files() -> tuple[list[Path], dict]:
+def _agent_source_files() -> tuple[list[Path], dict[str, str]]:
     manifest = json.loads(_read_regular(SOURCE / "sovagrid-bundle.json", 1024 * 1024))
     hashes = manifest.get("sha256")
     need(isinstance(hashes, dict), "Server source manifest is invalid")
@@ -631,10 +640,10 @@ def _agent_source_files() -> tuple[list[Path], dict]:
         name = str(path.relative_to(SOURCE))
         need(hashlib.sha256(_read_regular(path)).hexdigest() == hashes.get(name),
              "Agent source does not match the pinned manifest")
-    return files, hashes
+    return files, cast(dict[str, str], hashes)
 
 
-def _verify_local_source(files: list[Path], hashes: dict) -> None:
+def _verify_local_source(files: list[Path], hashes: Mapping[str, str]) -> None:
     for directory in (LOCAL_SOURCE, LOCAL_SOURCE / "sovagrid_agent"):
         info = directory.lstat()
         need(stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID and
@@ -652,7 +661,7 @@ def _verify_local_source(files: list[Path], hashes: dict) -> None:
              "Local Agent source no longer matches its bundle")
 
 
-def _install_agent_source(files: list[Path], hashes: dict) -> None:
+def _install_agent_source(files: list[Path], hashes: Mapping[str, str]) -> None:
     need(not LOCAL_SOURCE.exists() and not LOCAL_SOURCE.is_symlink(), "Local Agent source already exists")
     temporary = LOCAL_SOURCE.parent / (".sovagrid-agent-local-" + secrets.token_hex(10))
     temporary.mkdir(mode=0o755)
@@ -726,14 +735,14 @@ def _ensure_local_private_paths() -> int:
     return gid
 
 
-def _ensure_local_record() -> dict:
+def _ensure_local_record() -> LocalRecord:
     need(not LOCAL.is_symlink(), "Local Agent journal is unsafe")
     if LOCAL.exists():
         saved = _private_json(LOCAL)
         server_id = saved.get("server_id")
         digest = saved.get("token_sha256")
         need(isinstance(server_id, str) and str(uuid.UUID(server_id)) == server_id and
-             isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+             isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
              "Local Agent journal is invalid")
         token_info = LOCAL_TOKEN.lstat()
         need(token_info.st_gid == grp.getgrnam(LOCAL_USER).gr_gid and
@@ -741,7 +750,7 @@ def _ensure_local_record() -> dict:
              "Local Agent token permissions changed")
         need(hashlib.sha256(_read_regular(LOCAL_TOKEN, 256).strip()).hexdigest() == digest,
              "Local Agent token changed")
-        return saved
+        return cast("LocalRecord", saved)
     need(not LOCAL_TOKEN.exists() and not LOCAL_CONFIG.exists() and not LOCAL_UNIT.exists(),
          "Unowned local Agent files already exist")
     status, created = _with_admin(lambda bearer: _http(
@@ -757,10 +766,10 @@ def _ensure_local_record() -> dict:
     saved = {"protocol": 1, "server_id": server_id,
              "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "commands": False}
     _save_private(LOCAL, saved)
-    return saved
+    return cast("LocalRecord", saved)
 
 
-def _config_bytes(saved: dict, *, operations: dict | None = None,
+def _config_bytes(saved: LocalRecord, *, operations: LocalOperations | None = None,
                   service_socket: bool = False) -> bytes:
     operations = _operations_record() if operations is None else operations
     value = {"hub_url": "https://localhost:8767", "server_id": saved["server_id"],
@@ -777,7 +786,7 @@ def _config_bytes(saved: dict, *, operations: dict | None = None,
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def _config_service_socket(raw: bytes, saved: dict, *, operations: dict | None = None) -> bool:
+def _config_service_socket(raw: bytes, saved: LocalRecord, *, operations: LocalOperations | None = None) -> bool:
     """Accept only the two exact local-Agent config forms we own."""
     if raw == _config_bytes(saved, operations=operations):
         return False
@@ -808,7 +817,7 @@ def _service_setup_lock(timeout: float = 30) -> int:
         raise
 
 
-def _write_config(saved: dict, *, commands_pending: bool = False) -> None:
+def _write_config(saved: LocalRecord, *, commands_pending: bool = False) -> None:
     data = _config_bytes(saved)
     if LOCAL_CONFIG.exists():
         current = _read_regular(LOCAL_CONFIG)
@@ -822,14 +831,14 @@ def _write_config(saved: dict, *, commands_pending: bool = False) -> None:
 
 
 def _wait_local_metric(server_id: str, timeout: float = 100, *, since: int = 0) -> None:
-    def wait(bearer):
+    def wait(bearer: str) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 status, data = _http("GET", "/api/v1/servers", bearer=bearer)
                 servers = data.get("servers", []) if status == 200 else []
                 if any(item.get("id") == server_id and item.get("online") is True and
-                       isinstance(item.get("last_seen"), int) and item["last_seen"] >= since
+                       isinstance(item.get("last_seen"), int) and cast(int, item["last_seen"]) >= since
                        for item in servers):
                     return
             except PromotionError:
@@ -839,7 +848,7 @@ def _wait_local_metric(server_id: str, timeout: float = 100, *, since: int = 0) 
     _with_admin(wait)
 
 
-def activate(*, enable_commands: bool = False) -> dict:
+def activate(*, enable_commands: bool = False) -> PromotionReply:
     need(BASELINE.exists() and not BASELINE.is_symlink(), "Run prepare before installing the local Hub")
     need(_external_matches(capture_external(), _private_json(BASELINE)),
          "External Agent or SSH tunnel changed")
@@ -864,7 +873,7 @@ def activate(*, enable_commands: bool = False) -> dict:
         os.close(lock)
 
 
-def _activate_local(*, enable_commands: bool) -> dict:
+def _activate_local(*, enable_commands: bool) -> PromotionReply:
     # An authenticated local API call below confirms the running Hub.
     local_gid = _ensure_local_private_paths()
     saved = _ensure_local_record()
@@ -883,13 +892,13 @@ def _activate_local(*, enable_commands: bool) -> dict:
     subprocess.run(["systemctl", "enable", "--now", LOCAL_UNIT.name], check=True, timeout=40)
     _wait_local_metric(saved["server_id"])
     if enable_commands and not saved["commands"]:
-        def gate(bearer):
+        def gate(bearer: str) -> tuple[int, LocalAPIReply]:
             return _http("POST", f"/api/v1/servers/{saved['server_id']}/commands",
                          bearer=bearer, body={"enabled": True})
         status, result = _with_admin(gate)
         need(status == 200 and result.get("remote_commands_enabled") is True,
              "Local commands gate was not enabled")
-        current = {**saved, "commands": True}
+        current: LocalRecord = {**saved, "commands": True}
         raw = _read_regular(LOCAL_CONFIG)
         try:
             service_socket = _config_service_socket(raw, saved)

@@ -31,6 +31,15 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, IO, cast
+
+if TYPE_CHECKING:
+    from deploy.web_agent_types import Login, PinnedEndpoint, JumpConnectionArguments, RestoreArguments
+    from typing_extensions import Unpack
+    from sovagrid_connect.agent_rpc import AgentRPC
+    from sovagrid_connect.core import ConnectionOptions
+    from sovagrid_connect.portable_restore import PortableRestoreController
 
 
 FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
@@ -169,7 +178,7 @@ def reviewed_key_blob(blob: str, fingerprint: str) -> tuple[str, str]:
     return kind, blob
 
 
-def _read_bounded_probe_diagnostic(process: subprocess.Popen, *, timeout: float = 25) -> bytes:
+def _read_bounded_probe_diagnostic(process: subprocess.Popen[bytes], *, timeout: float = 25) -> bytes:
     """Read at most one byte beyond MAX_SCAN, then stop the whole SSH route."""
     diagnostic = bytearray()
     deadline = time.monotonic() + timeout
@@ -233,7 +242,7 @@ def _probe_jumped_target_host_key(config: Path, jump_broker: "AskpassBroker",
         jump_broker.disarm()
 
 
-def _probe_target_host_key(config: Path, environment: dict, fingerprint: str) -> None:
+def _probe_target_host_key(config: Path, environment: dict[str, str], fingerprint: str) -> None:
     argv = ["/usr/bin/ssh", "-F", str(config), "-v", "-N", "-T",
             "-o", "BatchMode=yes", "-o", "PreferredAuthentications=none",
             "-o", "ClearAllForwardings=yes",
@@ -284,7 +293,7 @@ def _peer_uid(connection: socket.socket) -> int:
     if not hasattr(socket, "SO_PEERCRED"):
         raise TargetSSHError("Проверка локального SSH-запроса недоступна.")
     raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    process, uid, _group = struct.unpack("3i", raw)
+    process, uid, _group = cast(tuple[int, int, int], struct.unpack("3i", raw))
     if process <= 0:
         raise TargetSSHError("Неверный локальный SSH-процесс.")
     return uid
@@ -293,7 +302,7 @@ def _peer_uid(connection: socket.socket) -> int:
 class AskpassBroker:
     """One recognized secret answer per SSH child; nothing secret on disk."""
 
-    def __init__(self, path: Path, method: str, secret: str, *, peer_uid=_peer_uid):
+    def __init__(self, path: Path, method: str, secret: str, *, peer_uid: Callable[[socket.socket], int] = _peer_uid) -> None:
         if method not in ("password", "private_key") or not isinstance(secret, str) or \
                 len(secret.encode("utf-8")) > MAX_SECRET or "\x00" in secret or \
                 "\r" in secret or "\n" in secret:
@@ -481,9 +490,11 @@ class PinnedTargetSSH:
 
     def __init__(self, *, host: str, port: int, username: str, fingerprint: str,
                  method: str, password: str = "", private_key: str = "", passphrase: str = "",
-                 jump: dict | None = None, target_host_key_blob: str = "",
+                 jump: Login | None = None, target_host_key_blob: str = "",
                  runtime_root: Path = Path("/run"), require_root: bool = True,
-                 scanner=_scan, peer_uid=_peer_uid, python: str = "/usr/bin/python3"):
+                 scanner: Callable[[str, int], bytes] = _scan,
+                 peer_uid: Callable[[socket.socket], int] = _peer_uid,
+                 python: str = "/usr/bin/python3") -> None:
         if require_root and (os.geteuid() != 0 or runtime_root != Path("/run")):
             raise TargetSSHError("Установщик Agent должен работать на хосте Hub от root.")
         if method not in ("password", "private_key") or not isinstance(password, str) or \
@@ -500,7 +511,7 @@ class PinnedTargetSSH:
             secret = passphrase
         self.alias = host_key_alias(fingerprint)
         self.jump_alias: str | None = None
-        self._jump: dict | None = None
+        self._jump: PinnedEndpoint | None = None
         self._jump_secret = ""
         self._jump_private_key = ""
         if jump is not None:
@@ -528,19 +539,18 @@ class PinnedTargetSSH:
             self.jump_alias = host_key_alias(jump["fingerprint"])
             reviewed_key_blob(target_host_key_blob, fingerprint)
             reviewed_key_blob(jump["host_key_blob"], jump["fingerprint"])
-            self._jump = {name: jump[name] for name in
-                          ("host", "port", "username", "fingerprint", "method", "host_key_blob")}
+            self._jump = cast("PinnedEndpoint", {name: jump[name] for name in
+                          ("host", "port", "username", "fingerprint", "method", "host_key_blob")})
         elif target_host_key_blob:
             raise TargetSSHError("Неверный подтверждённый SSH-маршрут.")
         # The Connect validator canonicalizes DNS/IPv6, username and port.
         from sovagrid_connect.core import ConnectionOptions
         try:
+            route: JumpConnectionArguments = {} if self._jump is None else {
+                "jump_host": self._jump["host"], "jump_port": self._jump["port"],
+                "jump_user": self._jump["username"], "jump_host_key_alias": self.jump_alias}
             self.options = ConnectionOptions(host=host, user=username, port=port,
-                host_key_alias=self.alias,
-                **({} if self._jump is None else {
-                    "jump_host": self._jump["host"], "jump_port": self._jump["port"],
-                    "jump_user": self._jump["username"],
-                    "jump_host_key_alias": self.jump_alias})).validated()
+                host_key_alias=self.alias, **route).validated()
         except (ValueError, OSError):
             raise TargetSSHError("Неверный адрес, порт или пользователь SSH.") from None
         self.fingerprint = fingerprint
@@ -594,7 +604,7 @@ class PinnedTargetSSH:
                 # The intermediary is directly reachable from Hub. Confirm
                 # its live key before making any authenticated connection.
                 scanned_kind, scanned_blob = reviewed_public_key(
-                    self._scanner(self.options.jump_host, self.options.jump_port),
+                    self._scanner(cast(str, self.options.jump_host), self.options.jump_port),
                     self._jump["fingerprint"])
                 if (jump_kind, jump_blob) != (scanned_kind, scanned_blob):
                     raise HostKeyChanged("SSH-ключ промежуточного хоста изменился.")
@@ -632,8 +642,8 @@ class PinnedTargetSSH:
                     jump_identity = folder / "identity_jump"
                     _write_private(jump_identity, self._jump_private_key.encode("utf-8"))
                     self.options = replace(self.options, jump_identity=str(jump_identity)).validated()
-                jump_options = self.options.__class__(host=self.options.jump_host,
-                    user=self.options.jump_user, port=self.options.jump_port,
+                jump_options = self.options.__class__(host=cast(str, self.options.jump_host),
+                    user=cast(str, self.options.jump_user), port=self.options.jump_port,
                     host_key_alias=self.jump_alias,
                     identity=str(jump_identity) if jump_identity is not None else None).validated()
                 jump_extra = extra.replace(str(known_hosts), str(jump_known_hosts))
@@ -693,10 +703,11 @@ class PinnedTargetSSH:
         self._secret = self._private_key = self._jump_secret = self._jump_private_key = ""
         self._target_host_key_blob = ""
 
-    def __exit__(self, *_exc) -> None:
+    def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def target_rpc(self, options, *, progress=None):
+    def target_rpc(self, options: ConnectionOptions, *,
+                   progress: Callable[[str], None] | None = None) -> AgentRPC:
         """Return the existing checked RPC with only its SSH transport replaced."""
         from sovagrid_connect.agent_rpc import AgentRPC
         if self.config_path is None or self.launcher_path is None or options != self.options:
@@ -705,7 +716,7 @@ class PinnedTargetSSH:
         rpc._installer = _HeadlessInstaller(options, self, popen=rpc._spawn)
         return rpc
 
-    def _ssh_environment(self, helper: str) -> dict:
+    def _ssh_environment(self, helper: str) -> dict[str, str]:
         nonce = self.broker.arm()
         try:
             jump_nonce = self.jump_broker.arm() if self._jump is not None else None
@@ -729,7 +740,7 @@ class PinnedTargetSSH:
         if self._jump_broker is not None:
             self._jump_broker.disarm()
 
-    def restore_controller(self, **kwargs):
+    def restore_controller(self, **kwargs: Unpack[RestoreArguments]) -> PortableRestoreController:
         """Use the shared restore protocol with this exact pinned SSH route."""
         from sovagrid_connect.portable_restore import PortableRestoreController
         if self.config_path is None or self.launcher_path is None:
@@ -792,7 +803,7 @@ def _chain_proxy_client(directory: str, node_index: str) -> int:
 
 @dataclass(repr=False)
 class _ChainNode:
-    options: object
+    options: ConnectionOptions
     fingerprint: str
     kind: str
     blob: str
@@ -801,7 +812,7 @@ class _ChainNode:
     private_key: str
 
     @classmethod
-    def from_login(cls, data: dict) -> "_ChainNode":
+    def from_login(cls, data: Login) -> "_ChainNode":
         from sovagrid_connect.core import ConnectionOptions
 
         if type(data) is not dict or set(data) != _CHAIN_LOGIN:
@@ -829,10 +840,13 @@ class _ChainNode:
 class PinnedChainSSH:
     """Physical pins and credentials stay in the live transport, separate from journal options."""
 
-    def __init__(self, *, logical_options, hops, host, port, username, fingerprint,
-                 method, password="", private_key="", passphrase="", target_host_key_blob,
+    def __init__(self, *, logical_options: ConnectionOptions, hops: Sequence[Login],
+                 host: str, port: int, username: str, fingerprint: str,
+                 method: str, password: str = "", private_key: str = "", passphrase: str = "", target_host_key_blob: str,
                  runtime_root: Path = Path("/run"), require_root: bool = True,
-                 scanner=_scan, peer_uid=_peer_uid, python: str = "/usr/bin/python3"):
+                 scanner: Callable[[str, int], bytes] = _scan,
+                 peer_uid: Callable[[socket.socket], int] = _peer_uid,
+                 python: str = "/usr/bin/python3") -> None:
         from sovagrid_connect.core import ConnectionOptions
         from sovagrid_connect.ssh_route import MAX_SSH_HOPS
 
@@ -849,9 +863,9 @@ class PinnedChainSSH:
                 re.fullmatch(rf"sg-r{len(hops)}-[a-z2-7]{{52}}", logical_options.host_key_alias or "") is None):
             raise TargetSSHError("SSH-маршрут установки изменился.")
         self.options = logical_options
-        self._nodes = tuple(_ChainNode.from_login(hop) for hop in hops) + (target,)
+        self._nodes: tuple[_ChainNode, ...] = tuple(_ChainNode.from_login(hop) for hop in hops) + (target,)
         self._root, self._scanner, self._peer_uid, self._python = runtime_root, scanner, peer_uid, python
-        self._temporary = None
+        self._temporary: tempfile.TemporaryDirectory[str] | None = None
         self._brokers: list[AskpassBroker] = []
         self.config_path: Path | None = None
         self.launcher_path: Path | None = None
@@ -895,7 +909,7 @@ class PinnedChainSSH:
             raise
 
     @staticmethod
-    def _write_config(folder, node, index, proxy) -> None:
+    def _write_config(folder: Path, node: _ChainNode, index: int, proxy: Path) -> None:
         from sovagrid_connect.core import _ssh_config
 
         known_hosts = folder / f"k{index}"
@@ -919,7 +933,7 @@ class PinnedChainSSH:
             config += f"    ProxyCommand {shlex.quote(str(proxy))} {index - 1}\n"
         _write_private(folder / f"c{index}", config.encode("utf-8"))
 
-    def _environment(self, *, include_target: bool) -> dict:
+    def _environment(self, *, include_target: bool) -> dict[str, str]:
         environment = os.environ.copy()
         for name in ("SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", _ASKPASS_SOCKET, _ASKPASS_NONCE,
                      _HOP_NONCES, "SOVAGRID_WEB_AGENT_JUMP_ASKPASS_SOCKET",
@@ -936,7 +950,7 @@ class PinnedChainSSH:
             self._disarm()
             raise
 
-    def _ssh_environment(self, _helper: str) -> dict:
+    def _ssh_environment(self, _helper: str) -> dict[str, str]:
         return self._environment(include_target=True)
 
     def _disarm(self) -> None:
@@ -953,10 +967,11 @@ class PinnedChainSSH:
             self._temporary.cleanup()
             self._temporary = None
 
-    def __exit__(self, *_exc) -> None:
+    def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def target_rpc(self, options, *, progress=None):
+    def target_rpc(self, options: ConnectionOptions, *,
+                   progress: Callable[[str], None] | None = None) -> AgentRPC:
         from sovagrid_connect.agent_rpc import AgentRPC
 
         if self.config_path is None or self.launcher_path is None or options != self.options:
@@ -969,15 +984,16 @@ class PinnedChainSSH:
 class _HeadlessInstaller:
     """Only the two methods AgentRPC uses from ServerInstaller."""
 
-    def __init__(self, options, transport: PinnedTargetSSH | PinnedChainSSH, *, popen):
+    def __init__(self, options: ConnectionOptions, transport: PinnedTargetSSH | PinnedChainSSH,
+                 *, popen: Callable[..., subprocess.Popen[bytes]]) -> None:
         self.options = options
         self.transport = transport
         self._popen = popen
         self._lock = threading.Lock()
-        self._process = None
+        self._process: subprocess.Popen[bytes] | None = None
 
     @contextmanager
-    def _session(self):
+    def _session(self) -> Iterator[tuple[str, str]]:
         if self.transport.config_path is None or self.transport.launcher_path is None:
             raise TargetSSHError("SSH-транспорт закрыт.")
         try:
@@ -986,7 +1002,8 @@ class _HeadlessInstaller:
             if isinstance(self.transport, PinnedChainSSH):
                 self.transport._disarm()
 
-    def _ssh(self, config: str, helper: str, command: str, *, input_file=None, privileged=True):
+    def _ssh(self, config: str, helper: str, command: str, *, input_file: IO[bytes] | int | None = None,
+             privileged: bool = True) -> subprocess.Popen[bytes]:
         from sovagrid_connect.installer import InstallError, _privileged_command
         if config != str(self.transport.config_path) or helper != str(self.transport.launcher_path):
             raise InstallError("Неверная конфигурация SSH.")
@@ -1008,11 +1025,11 @@ class _HeadlessInstaller:
             self._process = process
         return process
 
-    def _read_bounded(self, process, **kwargs):
+    def _read_bounded(self, process: subprocess.Popen[bytes], *, timeout: float, limit: int = 4096) -> bytes:
         from sovagrid_connect.installer import ServerInstaller
-        return ServerInstaller._read_bounded(self, process, **kwargs)
+        return ServerInstaller._read_bounded(self, process, timeout=timeout, limit=limit)
 
-    def cancel(self):
+    def cancel(self) -> None:
         with self._lock:
             process = self._process
         if process is not None and process.poll() is None:

@@ -22,7 +22,7 @@ by request ID until retired.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import base64
 from contextlib import contextmanager
@@ -38,10 +38,15 @@ import stat
 import threading
 import time
 import uuid
-from typing import Callable
+from collections.abc import Callable, Iterator, Mapping
 
 if TYPE_CHECKING:
     from deploy.web_agent_target_ssh import HostKeyChanged
+    from deploy.web_agent_types import ArchiveAudit, ArchiveEntry, ControllerFactory, CredentialLike, JobReply
+    from sovagrid_connect.core import ConnectionOptions
+    from sovagrid_connect.agent_enrollment import AgentEnrollment
+    from sovagrid_connect.enrollment_records import EnrollmentRecord
+    from sovagrid_connect.enrollment_journal import EnrollmentJournal, EnrollmentJournalError
 else:
     from web_agent_target_ssh import HostKeyChanged
 
@@ -69,13 +74,13 @@ _MAX_LIST_BYTES = 24 * 1024  # Leave room for the service's JSON envelope and ne
 class JobError(RuntimeError):
     """Fixed public error code; never format an SSH/Hub exception into a reply."""
 
-    def __init__(self, code: str, request_id: str | None = None):
+    def __init__(self, code: str, request_id: str | None = None) -> None:
         self.code = code
         self.request_id = request_id
         super().__init__(code)
 
 
-def _uuid(value: str) -> str:
+def _uuid(value: object) -> str:
     try:
         if not isinstance(value, str) or str(uuid.UUID(value)) != value:
             raise ValueError
@@ -97,7 +102,7 @@ def _alias(fingerprint: str) -> str:
     return "sg-" + base64.b32encode(digest).decode("ascii").rstrip("=").lower()
 
 
-def _vendor():
+def _vendor() -> tuple[type[ConnectionOptions], type[EnrollmentJournal], type[EnrollmentJournalError]]:
     """Load only the pinned Connect runtime inside this Blueprint source root."""
     import sys
     root = Path(__file__).resolve().parents[1] / "vendor/connect"
@@ -112,7 +117,7 @@ def _vendor():
         raise JobError("RUNTIME_UNAVAILABLE") from None
     for module in (sys.modules["sovagrid_connect.core"], sys.modules["sovagrid_connect.enrollment_journal"]):
         try:
-            Path(module.__file__).resolve().relative_to(root)
+            Path(cast(str, module.__file__)).resolve().relative_to(root)
         except (ValueError, TypeError, AttributeError):
             raise JobError("RUNTIME_UNAVAILABLE") from None
     return ConnectionOptions, EnrollmentJournal, EnrollmentJournalError
@@ -122,23 +127,23 @@ def _vendor():
 class ControllerBinding:
     """Factory result: an AgentEnrollment and its ephemeral target transport."""
 
-    controller: object
-    target_options: object
+    controller: AgentEnrollment
+    target_options: ConnectionOptions
     close_transport: Callable[[], None]
 
 
 @dataclass(repr=False)
 class _Live:
     binding: ControllerBinding
-    credential: object = field(repr=False)
+    credential: CredentialLike = field(repr=False)
     request_id: str | None
     expires_at: float
     expiry_timer: threading.Timer | None = field(default=None, repr=False)
 
 
-def _public_record(record: dict) -> dict:
-    target = record.get("target") or {}
-    registration = record.get("registration") or {}
+def _public_record(record: EnrollmentRecord) -> JobReply:
+    target: Mapping[str, object] = record.get("target") or {}
+    registration: Mapping[str, object] = record.get("registration") or {}
     phase = record.get("phase")
     if phase not in _PHASES:
         raise JobError("INVALID_JOURNAL")
@@ -149,13 +154,13 @@ def _public_record(record: dict) -> dict:
             "revision": record.get("revision"),
             "created_at": record.get("created_at"), "updated_at": record.get("updated_at"),
             "cleanup_required": record.get("cleanup_required") is True,
-            "server_id": target.get("server_id"),
-            "registration_state": registration.get("state"),
+            "server_id": cast(str | None, target.get("server_id")),
+            "registration_state": cast(str | None, registration.get("state")),
             "recoverable": phase != "active" or record.get("cleanup_required") is True,
             **({"hop_count": int(chain[1])} if chain else {})}
 
 
-def _unique_json_object(pairs):
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         if key in value:
@@ -175,9 +180,9 @@ class WebAgentJobs:
     """
 
     def __init__(self, *, journal_root: Path, bundle_path: Path, bundle_sha256: str,
-                 controller_factory: Callable[..., ControllerBinding],
+                 controller_factory: ControllerFactory,
                  root_check: Callable[[], bool] | None = None,
-                 monotonic: Callable[[], float] = time.monotonic):
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
         ConnectionOptions, EnrollmentJournal, EnrollmentJournalError = _vendor()
         import sys
         max_records = sys.modules["sovagrid_connect.enrollment_journal"].MAX_RECORDS
@@ -203,7 +208,7 @@ class WebAgentJobs:
         self._live: _Live | None = None
         self._lock_path = self.journal.root / ".enrollment-web-mutation"
 
-    def _root(self):
+    def _root(self) -> None:
         if not self._root_check():
             raise JobError("ROOT_REQUIRED")
 
@@ -239,7 +244,7 @@ class WebAgentJobs:
         return selected
 
     @contextmanager
-    def _exclusive(self):
+    def _exclusive(self) -> Iterator[None]:
         self._root()
         if not self._operation_lock.acquire(blocking=False):
             raise JobError("BUSY")
@@ -276,14 +281,14 @@ class WebAgentJobs:
             self._operation_lock.release()
 
     @staticmethod
-    def _wipe(credential):
+    def _wipe(credential: CredentialLike) -> None:
         try:
             credential.wipe()
         except Exception:
             pass
 
     @contextmanager
-    def _credential_guard(self, credential):
+    def _credential_guard(self, credential: CredentialLike) -> Iterator[None]:
         if not callable(getattr(credential, "wipe", None)):
             raise JobError("INVALID_CREDENTIAL")
         try:
@@ -296,7 +301,7 @@ class WebAgentJobs:
             raise
 
     @staticmethod
-    def _close(binding: ControllerBinding):
+    def _close(binding: ControllerBinding) -> None:
         failure = False
         try:
             binding.controller.close()
@@ -310,7 +315,7 @@ class WebAgentJobs:
         if failure:
             raise JobError("CLOSE_UNCERTAIN")
 
-    def _release(self):
+    def _release(self) -> None:
         with self._state_lock:
             live, self._live = self._live, None
         if live is not None:
@@ -351,7 +356,7 @@ class WebAgentJobs:
         finally:
             self._operation_lock.release()
 
-    def _binding_options(self, target_options, fingerprint, credential):
+    def _binding_options(self, target_options: ConnectionOptions, fingerprint: str, credential: CredentialLike) -> ConnectionOptions:
         alias = _alias(fingerprint)
         if not isinstance(target_options, self._options_class):
             raise JobError("INVALID_TARGET")
@@ -379,7 +384,7 @@ class WebAgentJobs:
             raise JobError("HOST_KEY_MISMATCH")
         return replace(options, host_key_alias=alias)
 
-    def _binding(self, options, fingerprint, credential) -> ControllerBinding:
+    def _binding(self, options: ConnectionOptions, fingerprint: str, credential: CredentialLike) -> ControllerBinding:
         binding = None
         try:
             binding = self._factory(target_options=options, fingerprint=fingerprint,
@@ -390,7 +395,7 @@ class WebAgentJobs:
             stable = set(asdict(options)) - {"identity", "jump_identity"}
             if any(getattr(effective, key) != getattr(options, key) for key in stable):
                 raise JobError("INVALID_FACTORY")
-            if _CHAIN_ALIAS.fullmatch(options.host_key_alias) and (
+            if _CHAIN_ALIAS.fullmatch(options.host_key_alias or "") and (
                     effective.identity is not None or effective.jump_identity is not None):
                 raise JobError("INVALID_FACTORY")
             return binding
@@ -417,13 +422,13 @@ class WebAgentJobs:
             raise JobError("SSH_UNAVAILABLE") from None
 
     @staticmethod
-    def _canonical(value) -> bytes:
+    def _canonical(value: object) -> bytes:
         return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
                           separators=(",", ":")).encode("utf-8")
 
     @classmethod
     def _archive_entry(cls, line: bytes, previous_sha: str | None = None,
-                       sequence: int | None = None) -> dict:
+                       sequence: int | None = None) -> ArchiveEntry:
         try:
             value = json.loads(line, object_pairs_hook=_unique_json_object)
             if (type(value) is not dict or set(value) != {"protocol", "sequence", "archived_at",
@@ -445,7 +450,7 @@ class WebAgentJobs:
                     (sequence is not None and value["sequence"] != sequence)):
                 raise ValueError
             _uuid(value["record"].get("request_id"))
-            return value
+            return cast("ArchiveEntry", value)
         except (ValueError, TypeError, KeyError, UnicodeError, OverflowError,
                 RecursionError, JobError):
             raise JobError("ARCHIVE_UNSAFE") from None
@@ -479,7 +484,7 @@ class WebAgentJobs:
             raise JobError("ARCHIVE_UNSAFE") from None
 
     @classmethod
-    def _archive_tail(cls, descriptor: int) -> dict | None:
+    def _archive_tail(cls, descriptor: int) -> ArchiveEntry | None:
         try:
             size = os.fstat(descriptor).st_size
             if size > _ARCHIVE_MAX_BYTES:
@@ -510,7 +515,7 @@ class WebAgentJobs:
         except OSError:
             raise JobError("ARCHIVE_UNSAFE") from None
 
-    def _archive_completed(self, record: dict) -> None:
+    def _archive_completed(self, record: EnrollmentRecord) -> None:
         if record["phase"] != "active" or record["cleanup_required"]:
             raise JobError("ARCHIVE_UNSAFE")
         descriptor, created = self._archive_fd(create=True)
@@ -521,7 +526,7 @@ class WebAgentJobs:
                 if previous["record_sha256"] != record_sha:
                     raise JobError("ARCHIVE_UNSAFE")
                 return  # Crash after durable append, before journal removal.
-            entry = {"protocol": 1, "sequence": previous["sequence"] + 1 if previous else 1,
+            entry: dict[str, object] = {"protocol": 1, "sequence": previous["sequence"] + 1 if previous else 1,
                      "archived_at": max(1, int(time.time())), "record": record,
                      "record_sha256": record_sha,
                      "previous_sha256": previous["entry_sha256"] if previous else _ZERO_SHA}
@@ -548,7 +553,7 @@ class WebAgentJobs:
         finally:
             os.close(descriptor)
 
-    def _retire_completed(self, rows: list[dict]) -> None:
+    def _retire_completed(self, rows: list[EnrollmentRecord]) -> None:
         if len(rows) < self._journal_max_records - 1:
             return
         # Keep a recent installer history while guaranteeing room for new
@@ -560,7 +565,7 @@ class WebAgentJobs:
             self._archive_completed(record)
             self.journal.remove(record["request_id"], record["revision"])
 
-    def verify_completed_archive(self) -> dict:
+    def verify_completed_archive(self) -> ArchiveAudit:
         """Verify the whole private archive chain for backup or local audit."""
         with self._exclusive():
             descriptor, _created = self._archive_fd(create=False)
@@ -595,16 +600,16 @@ class WebAgentJobs:
         record = self.journal.load(request_id)
         if record is None:
             raise JobError("NOT_FOUND")
-        if record["revision"] != expected_revision or live.binding.controller.record["revision"] != expected_revision:
+        if record["revision"] != expected_revision or cast("EnrollmentRecord", live.binding.controller.record)["revision"] != expected_revision:
             raise JobError("STALE_REVISION", request_id)
         return live
 
-    def prepare(self, *, target_options, reviewed_fingerprint: str, credential, session_token: str,
-                name: str, hub_host: str, hub_port: int, local_port: int) -> dict:
+    def prepare(self, *, target_options: ConnectionOptions, reviewed_fingerprint: str, credential: CredentialLike, session_token: str,
+                name: str, hub_host: str, hub_port: int, local_port: int) -> JobReply:
         with self._credential_guard(credential), self._exclusive():
             if not isinstance(session_token, str) or _BEARER.fullmatch(session_token) is None:
                 raise JobError("AUTH_REQUIRED")
-            rows = self.journal.list()
+            rows = cast("list[EnrollmentRecord]", self.journal.list())
             pending = [row for row in rows if row["phase"] != "active" or row["cleanup_required"]]
             if pending:
                 raise JobError("RECOVERY_REQUIRED", pending[0]["request_id"])
@@ -632,8 +637,8 @@ class WebAgentJobs:
                         "platform": preview["platform"], "source_commits": preview["source_commits"],
                         "writes": True, "activation_writes": False}
             except Exception:
-                record = getattr(binding.controller, "record", None)
-                request_id = record.get("request_id") if isinstance(record, dict) else None
+                uncertain_record = getattr(binding.controller, "record", None)
+                request_id = uncertain_record.get("request_id") if isinstance(uncertain_record, dict) else None
                 if request_id is None:
                     self._release()
                 else:
@@ -642,7 +647,7 @@ class WebAgentJobs:
                     self._schedule_expiry(live, _LEASE_SECONDS)
                 raise JobError("PREPARE_UNCERTAIN", request_id) from None
 
-    def apply(self, request_id: str, expected_revision: int) -> dict:
+    def apply(self, request_id: str, expected_revision: int) -> JobReply:
         with self._exclusive():
             live = self._current(request_id, expected_revision)
             try:
@@ -653,8 +658,8 @@ class WebAgentJobs:
             finally:
                 self._release()
 
-    def resume(self, request_id: str, *, target_options, reviewed_fingerprint: str,
-               credential, session_token: str) -> dict:
+    def resume(self, request_id: str, *, target_options: ConnectionOptions, reviewed_fingerprint: str,
+               credential: CredentialLike, session_token: str) -> JobReply:
         with self._credential_guard(credential), self._exclusive():
             _uuid(request_id)
             if not isinstance(session_token, str) or _BEARER.fullmatch(session_token) is None:
@@ -666,9 +671,9 @@ class WebAgentJobs:
                 raise JobError("ALREADY_ACTIVE", request_id)
             saved = record["target_connection"]
             options = self._binding_options(target_options, reviewed_fingerprint, credential)
-            if not hmac.compare_digest(saved["host_key_alias"] or "", options.host_key_alias):
+            if not hmac.compare_digest(saved["host_key_alias"] or "", options.host_key_alias or ""):
                 raise JobError("HOST_KEY_MISMATCH", request_id)
-            if any(getattr(options, key) != saved[key] for key in _ROUTE_FIELDS):
+            if any(getattr(options, key) != cast(Mapping[str, object], saved)[key] for key in _ROUTE_FIELDS):
                 raise JobError("TARGET_CHANGED", request_id)
             self._release()
             saved_bundle = record["bundle"]
@@ -696,7 +701,7 @@ class WebAgentJobs:
                 self._release()
                 raise JobError("RESUME_UNCERTAIN", request_id) from None
 
-    def cleanup(self, request_id: str, expected_revision: int) -> dict:
+    def cleanup(self, request_id: str, expected_revision: int) -> JobReply:
         with self._exclusive():
             live = self._current(request_id, expected_revision)
             try:
@@ -709,7 +714,7 @@ class WebAgentJobs:
             finally:
                 self._release()
 
-    def interrupt(self, request_id: str | None = None) -> dict:
+    def interrupt(self, request_id: str | None = None) -> JobReply:
         """Signal cancellation without waiting for a blocked SSH operation."""
         if request_id is not None:
             _uuid(request_id)
@@ -723,7 +728,7 @@ class WebAgentJobs:
             raise JobError("INTERRUPT_UNCERTAIN", live.request_id) from None
         return {"protocol": 1, "request_id": live.request_id, "cancel_requested": True}
 
-    def status(self, request_id: str) -> dict:
+    def status(self, request_id: str) -> JobReply:
         try:
             record = self.journal.load(_uuid(request_id))
         except self._journal_error:
@@ -732,9 +737,9 @@ class WebAgentJobs:
             raise JobError("NOT_FOUND")
         return _public_record(record)
 
-    def list(self) -> list[dict]:
+    def list(self) -> list[JobReply]:
         try:
-            records = self.journal.list()
+            records = cast("list[EnrollmentRecord]", self.journal.list())
         except self._journal_error:
             raise JobError("JOURNAL_UNAVAILABLE") from None
         pending = [_public_record(record) for record in records
@@ -754,7 +759,7 @@ class WebAgentJobs:
             result = candidate
         return result
 
-    def close(self):
+    def close(self) -> None:
         """Drop live credentials; durable unfinished records remain recoverable."""
         with self._state_lock:
             live = self._live
