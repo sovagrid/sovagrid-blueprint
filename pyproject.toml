@@ -3,7 +3,7 @@ python_version = "3.10"
 strict = true
 explicit_package_bases = true
 mypy_path = ["$MYPY_CONFIG_FILE_DIR/vendor/connect"]
-files = ["deploy", "package_server.py"]
+files = ["deploy", "tools", "package_server.py"]
 
 [tool.ruff]
 target-version = "py310"

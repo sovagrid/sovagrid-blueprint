@@ -16,10 +16,18 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+from collections.abc import Mapping
+from typing import TypedDict, cast
 
 
-def request(path: str, context: ssl.SSLContext, payload: dict | None = None,
-            token: str | None = None, method: str = "POST") -> dict:
+class EnrollmentResponse(TypedDict, total=False):
+    token: str
+    id: str
+    agent_token: str
+
+
+def request(path: str, context: ssl.SSLContext, payload: Mapping[str, object] | None = None,
+            token: str | None = None, method: str = "POST") -> EnrollmentResponse:
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -28,7 +36,7 @@ def request(path: str, context: ssl.SSLContext, payload: dict | None = None,
         "https://localhost:8767" + path, data=data, headers=headers, method=method
     )
     with urllib.request.urlopen(req, context=context, timeout=10) as response:
-        return json.load(response)
+        return cast(EnrollmentResponse, json.load(response))
 
 
 def write_private(path: Path, content: str, gid: int) -> None:

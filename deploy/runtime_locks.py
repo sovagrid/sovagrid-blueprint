@@ -16,7 +16,7 @@ NAMES = ("sovagrid-installation.lock", "sovagrid-promotion.lock")
 
 
 def ensure(directory: Path = Path("/run"), *, uid: int = 0, gid: int = 0) -> None:
-    def checked(value):
+    def checked(value: os.stat_result) -> None:
         if (not stat.S_ISREG(value.st_mode) or value.st_nlink != 1 or
                 (value.st_uid, value.st_gid, stat.S_IMODE(value.st_mode)) != (uid, gid, 0o600)):
             raise ValueError("UNSAFE_RUNTIME_LOCK")

@@ -7,6 +7,47 @@ import argparse
 import json
 from pathlib import Path
 import re
+from collections.abc import Sequence
+from typing import TypedDict, cast
+
+
+class HubCapabilities(TypedDict):
+    python_minimum: str
+    required_python_modules: list[str]
+    required_crypto: list[str]
+    filesystem_capabilities: list[str]
+    network: list[str]
+
+
+class ManagedCapabilities(TypedDict):
+    kernel: str
+    python_executable: str
+    python_minimum: str
+    systemd_minimum: str
+    systemd_states: list[str]
+    identity: str
+    nologin: str
+    procfs: list[str]
+    command_semantics: list[str]
+    automatic_package_adapters: list[str]
+    container_engine: str
+    compose_minimum_major: int
+    bash_minimum_major: int
+    journal: str
+    docker_executable: str
+    docker_endpoint: str
+
+
+class PortableCapabilities(TypedDict):
+    contract: str
+    platform_pairs: list[str]
+
+
+class CapabilityPolicy(TypedDict):
+    format: int
+    hub_runtime: HubCapabilities
+    managed_host: ManagedCapabilities
+    portable_restore: PortableCapabilities
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = (
@@ -31,7 +72,7 @@ TARGETS = (
 )
 
 
-def policy(path):
+def policy(path: str | Path) -> tuple[CapabilityPolicy, dict[str, str]]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if (
         not isinstance(data, dict)
@@ -74,7 +115,7 @@ def policy(path):
     }:
         raise ValueError("invalid Hub runtime capabilities")
 
-    def python_version(value):
+    def python_version(value: object) -> str:
         if (
             not isinstance(value, str)
             or re.fullmatch(r"[1-9][0-9]*\.(?:0|[1-9][0-9]*)", value) is None
@@ -123,15 +164,20 @@ def policy(path):
         or restore["platform_pairs"] != ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04"]
     ):
         raise ValueError("portable restore contract needs separate migration support")
-    return data, {
+    return cast(CapabilityPolicy, data), {
         "SOVAGRID_MIN_PYTHON": host["python_minimum"],
         "SOVAGRID_MIN_SYSTEMD": host["systemd_minimum"],
     }
 
 
 def synchronize(
-    base, literal, *, write=False, targets=TARGETS, variable="SOVAGRID_MIN_PYTHON"
-):
+    base: str | Path,
+    literal: str,
+    *,
+    write: bool = False,
+    targets: Sequence[str] = TARGETS,
+    variable: str = "SOVAGRID_MIN_PYTHON",
+) -> list[str]:
     assignment = re.compile(
         r"""(\b""" + re.escape(variable) + r"""\s*=\s*)(['"])([a-z0-9. :]+)(\2)"""
     )
@@ -152,7 +198,7 @@ def synchronize(
     return differences
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("check", "sync"))
     parser.add_argument("--root", type=Path, default=ROOT.parent)

@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Iterator
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -22,7 +23,25 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable
+from typing import Any, Callable, Protocol, TypedDict, cast
+
+
+class MonitoringReply(TypedDict, total=False):
+    protocol: int
+    action: str
+    state: str
+    image_version: str
+    review_sha256: str
+
+
+class SourceInspector(Protocol):
+    def __call__(self, root: Path, *, allow_generated: bool = False) -> tuple[str, dict[str, str]]: ...
+
+
+class SourceVerifier(TypedDict):
+    source_manifest: SourceInspector
+    installation_lock: Callable[[], AbstractContextManager[int]]
+    UpdateFailure: type[Exception]
 
 SOURCE = Path("/opt/sovagrid-src")
 STATE = Path("/var/lib/sovagrid-monitoring")
@@ -78,12 +97,12 @@ class Review:
         ]
         return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode("ascii")).hexdigest()
 
-    def result(self) -> dict:
+    def result(self) -> MonitoringReply:
         return {"protocol": 1, "action": "preview", "state": self.state,
                 "image_version": IMAGE_VERSION, "review_sha256": self.fingerprint}
 
 
-def _docker(*arguments: str, timeout: int = 6, extra_env: dict | None = None) -> str:
+def _docker(*arguments: str, timeout: int = 6, extra_env: dict[str, str] | None = None) -> str:
     try:
         result = subprocess.run(["docker", "--host=unix:///var/run/docker.sock", *arguments],
                                 env=COMMAND_ENV | (extra_env or {}), timeout=timeout, check=True,
@@ -106,8 +125,8 @@ def _metadata(path: Path, *, uid: int, mode: int | None = None,
     return info
 
 
-def _verifier():
-    return runpy.run_path(str(DEPLOY / "remote_update_worker.py"))
+def _verifier() -> SourceVerifier:
+    return cast(SourceVerifier, runpy.run_path(str(DEPLOY / "remote_update_worker.py")))
 
 
 def _container_ids(project: str, *, service: str | None = None, running: bool = False) -> list[str]:
@@ -122,11 +141,11 @@ def _container_ids(project: str, *, service: str | None = None, running: bool = 
     return ids
 
 
-def _inspect(container: str) -> dict:
+def _inspect(container: str) -> dict[str, Any]:
     details = json.loads(_docker("container", "inspect", container))
     if type(details) is not list or len(details) != 1 or details[0]["Id"] != container:
         raise ValueError("Unexpected container identity")
-    return details[0]
+    return cast(dict[str, Any], details[0])
 
 
 def _running_hub(expected_manifest: str | None = None) -> Hub:
@@ -218,7 +237,7 @@ def _create_state() -> str:
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
-    return _token_hash()
+    return cast(str, _token_hash())
 
 
 def _sync(path: Path) -> None:
@@ -229,7 +248,7 @@ def _sync(path: Path) -> None:
         os.close(fd)
 
 
-def _collector_details(token_hash: str | None) -> dict | None:
+def _collector_details(token_hash: str | None) -> dict[str, Any] | None:
     ids = _container_ids(PROJECT)
     if not ids:
         return None
@@ -317,8 +336,8 @@ def _review() -> Review:
         raise MonitoringError("MONITORING_UNAVAILABLE") from None
 
 
-def _install(review: Review, authorize: Callable[[], None]) -> dict:
-    result = {"protocol": 1, "action": "applied", "state": "ready", "image_version": IMAGE_VERSION}
+def _install(review: Review, authorize: Callable[[], None]) -> MonitoringReply:
+    result: MonitoringReply = {"protocol": 1, "action": "applied", "state": "ready", "image_version": IMAGE_VERSION}
     if review.state == "ready":
         return result
     authorize()
@@ -361,7 +380,7 @@ def _install(review: Review, authorize: Callable[[], None]) -> dict:
         raise MonitoringError("MONITORING_UNCERTAIN") from None
 
 
-def execute(action: str, payload: object, *, authorize: Callable[[], None]) -> dict:
+def execute(action: str, payload: object, *, authorize: Callable[[], None]) -> MonitoringReply:
     if type(payload) is not dict:
         raise MonitoringError("INVALID_INPUT")
     if action == "preview" and not payload:
@@ -377,7 +396,7 @@ def execute(action: str, payload: object, *, authorize: Callable[[], None]) -> d
 
 
 @contextmanager
-def operation_lock():
+def operation_lock() -> Iterator[None]:
     """Follow the installer lock order before the broker's public Web lock."""
     verifier = _verifier()
     installation_error = verifier["UpdateFailure"]

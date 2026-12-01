@@ -27,12 +27,12 @@ class BuildContextError(RuntimeError):
     pass
 
 
-def directory(info):
+def directory(info: os.stat_result) -> None:
     if not stat.S_ISDIR(info.st_mode):
         raise BuildContextError("INVALID_CONTEXT")
 
 
-def identity(info):
+def identity(info: os.stat_result) -> tuple[int, int, int, int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
             info.st_nlink, info.st_size, info.st_mtime_ns)
 
@@ -95,7 +95,7 @@ def refresh(source_root: Path) -> int:
     return len(files)
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1:
         return 2

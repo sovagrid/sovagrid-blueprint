@@ -25,6 +25,21 @@ import sys
 import tempfile
 import time
 
+from collections.abc import Iterator, Mapping
+from typing import ContextManager, Protocol, TypedDict, cast
+
+
+class CandidatePolicy(TypedDict):
+    format: int
+    archive_sha256: str
+    expected_current_manifest: str
+    created_at: int
+    expires_at: int
+
+
+class LayoutAdmission(Protocol):
+    def layout_guard(self, expected: str, *, candidate: bool = False) -> ContextManager[None]: ...
+
 
 POLICY = Path("/etc/sovagrid-hub/hub-only-auto-update.json")
 STATUS = Path("/var/lib/sovagrid/hub-only-update-status.json")
@@ -107,11 +122,11 @@ def atomic_private(path: Path, payload: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def json_bytes(value: dict) -> bytes:
+def json_bytes(value: Mapping[str, object]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def load_policy() -> dict | None:
+def load_policy() -> CandidatePolicy | None:
     safe_directory(POLICY.parent)
     raw = safe_file(POLICY, optional=True)
     if raw is None:
@@ -129,7 +144,7 @@ def load_policy() -> dict | None:
     digest(value["expected_current_manifest"])
     if not (0 < value["created_at"] < value["expires_at"] <= value["created_at"] + MAX_LIFETIME):
         raise Refused("INVALID_POLICY")
-    return value
+    return cast(CandidatePolicy, value)
 
 
 def remove_policy() -> None:
@@ -144,7 +159,7 @@ def remove_policy() -> None:
 
 
 @contextlib.contextmanager
-def exclusive() -> object:
+def exclusive() -> Iterator[None]:
     require_root()
     safe_directory(LOCK.parent)
     try:
@@ -199,7 +214,7 @@ def worker(*args: str) -> subprocess.CompletedProcess[str]:
                                        process.returncode, stdout, stderr)
 
 
-def save_status(state: str, *, policy: dict | None = None, detail: str = "") -> None:
+def save_status(state: str, *, policy: CandidatePolicy | None = None, detail: str = "") -> None:
     record = {"format": 1, "state": state, "updated_at": int(time.time()),
               "archive_sha256": policy["archive_sha256"] if policy else None,
               "expected_current_manifest": policy["expected_current_manifest"] if policy else None,
@@ -207,7 +222,7 @@ def save_status(state: str, *, policy: dict | None = None, detail: str = "") -> 
     atomic_private(STATUS, json_bytes(record))
 
 
-def _signed_layout_module():
+def _signed_layout_module() -> LayoutAdmission:
     helper = Path(__file__).with_name("release_feed.py")
     try:
         info = helper.lstat()
@@ -220,13 +235,13 @@ def _signed_layout_module():
             raise Refused("UNSAFE_WORKER")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        return module
+        return cast(LayoutAdmission, module)
     except OSError as error:
         raise Refused("UNSAFE_WORKER") from error
 
 
 @contextlib.contextmanager
-def signed_layout_guard(layout: str | None):
+def signed_layout_guard(layout: str | None) -> Iterator[None]:
     """Optional feed admission under the already-held policy lock.
 
     Legacy SSH arm keeps its existing contract. Feed arm additionally pins the
@@ -270,7 +285,7 @@ def arm(archive: str, current: str, *, layout: str | None = None) -> None:
                 if result.returncode != 0 or "SG_HUB_ONLY_CANDIDATE:OK" not in result.stdout.splitlines():
                     raise Refused("PREFLIGHT_FAILED")
                 now = int(time.time())
-                policy = {"format": 1, "archive_sha256": archive,
+                policy: CandidatePolicy = {"format": 1, "archive_sha256": archive,
                           "expected_current_manifest": current,
                           "created_at": now, "expires_at": now + POLICY_LIFETIME}
                 created_policy = policy

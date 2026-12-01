@@ -55,7 +55,7 @@ def require(condition: bool, message: str) -> None:
 
 def safe_path(value: str) -> PurePosixPath:
     path = PurePosixPath(value)
-    require(path.parts and path.parts[0] == "sovagrid_connect" and
+    require(bool(path.parts) and path.parts[0] == "sovagrid_connect" and
             len(path.parts) >= 2 and not path.is_absolute() and
             all(_SAFE_PART.fullmatch(part) and part not in (".", "..") for part in path.parts) and
             path.as_posix() == value, "Unexpected upstream package path")
