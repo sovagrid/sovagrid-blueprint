@@ -25,7 +25,10 @@ import sys
 import time
 from collections.abc import Iterator
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from deploy.host_operation_types import (ExportOptions, HostOperationPhase, HostOperationRecord, PublicOperation, OperationList)
 import uuid
 import urllib.request
 
@@ -256,7 +259,7 @@ def _record_path(identity: str) -> Path:
     return _state_dir(create=False) / (_id(identity) + ".json")
 
 
-def _record(identity: str) -> dict[str, Any]:
+def _record(identity: str) -> HostOperationRecord:
     try:
         value = json.loads(_private_read(_record_path(identity)))
     except (UnicodeError, ValueError) as exc:
@@ -326,12 +329,12 @@ def _record(identity: str) -> dict[str, Any]:
                     for service, item in installed.items()) or
                 len({item["image_id"] for item in installed.values()}) != len(installed) or
                 (value["phase"] == "complete") != (receipt is not None) or
-                (receipt is not None and not _valid_image_receipt(receipt, value))):
+                (receipt is not None and not _valid_image_receipt(receipt, cast("HostOperationRecord", value)))):
             raise Refused("INVALID_STATE")
-    return value
+    return cast("HostOperationRecord", value)
 
 
-def _valid_image_receipt(receipt: Any, value: dict[str, Any]) -> bool:
+def _valid_image_receipt(receipt: object, value: HostOperationRecord) -> bool:
     fields = {
             "protocol", "host_archive_id", "host_archive_sha256",
             "source_manifest_sha256", "images_sha256", "images", "container_ids",
@@ -363,7 +366,7 @@ def _valid_image_receipt(receipt: Any, value: dict[str, Any]) -> bool:
             (not v2 or receipt["unit_states"] == value["unit_states"]))
 
 
-def _valid_unit_states(states: Any, layout: str, active_units: list[str],
+def _valid_unit_states(states: object, layout: str, active_units: list[str],
                        unit_hashes: dict[str, str]) -> bool:
     if not isinstance(states, dict) or len(states) > MAX_UNIT_STATES:
         return False
@@ -389,7 +392,7 @@ def _valid_unit_states(states: Any, layout: str, active_units: list[str],
         set(unit_hashes).issubset(states))
 
 
-def _valid_archive(value: Any) -> bool:
+def _valid_archive(value: object) -> bool:
     return (isinstance(value, dict) and set(value) == {"id", "created_at", "layout", "bytes", "files"} and
             isinstance(value["id"], str) and REQUEST.fullmatch(value["id"]) is not None and
             isinstance(value["created_at"], str) and len(value["created_at"]) <= 40 and
@@ -398,13 +401,13 @@ def _valid_archive(value: Any) -> bool:
             0 < value["files"] <= backup.MAX_FILES)
 
 
-def _write_record(value: dict[str, Any]) -> None:
+def _write_record(value: HostOperationRecord) -> None:
     _private_write(_record_path(value["request_id"]),
                    (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"))
 
 
-def _phase(value: dict[str, Any], phase: str, *, error: str | None = None,
-           archive: dict[str, Any] | None = None) -> None:
+def _phase(value: HostOperationRecord, phase: HostOperationPhase, *, error: str | None = None,
+           archive: backup.ArchiveSummary | None = None) -> None:
     if phase not in PHASES:
         raise Refused("INVALID_STATE")
     value["phase"] = phase
@@ -415,7 +418,7 @@ def _phase(value: dict[str, Any], phase: str, *, error: str | None = None,
     _write_record(value)
 
 
-def _public(value: dict[str, Any]) -> dict[str, Any]:
+def _public(value: HostOperationRecord) -> PublicOperation:
     return {"ok": True, "protocol": PROTOCOL, "request_id": value["request_id"],
             "phase": value["phase"], "archive": value["archive"],
             "error": value["error"], "created_at": value["created_at"]}
@@ -567,7 +570,7 @@ def _systemd_state(action: str, unit: str, allowed: frozenset[str]) -> str:
     return state
 
 
-def _unit_states(layout: str) -> dict[str, dict[str, Any]]:
+def _unit_states(layout: str) -> dict[str, images.UnitState]:
     """Read every present managed unit before writers are paused."""
     sources = _managed_unit_sources(layout)
     if len(sources) > MAX_UNIT_STATES:
@@ -578,7 +581,7 @@ def _unit_states(layout: str) -> dict[str, dict[str, Any]]:
     # Uninstantiated template units can report unknown while their unit file
     # is present; they have no active instance to restore from this filename.
     active_states = frozenset(("active", "inactive", "failed", "unknown"))
-    states = {}
+    states: dict[str, images.UnitState] = {}
     for source in sources:
         if not backup._present(source.path):
             continue
@@ -591,7 +594,7 @@ def _unit_states(layout: str) -> dict[str, dict[str, Any]]:
     return states
 
 
-def _unit_states_unchanged(value: dict[str, Any], *, include_active: bool) -> bool:
+def _unit_states_unchanged(value: HostOperationRecord, *, include_active: bool) -> bool:
     if "unit_states" not in value:
         return True  # Legacy v1 operations have no full unit-state snapshot.
     current = _unit_states(value["layout"])
@@ -618,7 +621,7 @@ def _compose_stop(services: list[str]) -> None:
         raise Refused("STOP_FAILED")
 
 
-def _stop(value: dict[str, Any]) -> None:
+def _stop(value: HostOperationRecord) -> None:
     units = value["active_units"]
     for suffix in (".timer", ".socket", ".service"):
         selected = [unit for unit in units if unit.endswith(suffix)]
@@ -630,7 +633,7 @@ def _stop(value: dict[str, Any]) -> None:
         raise Refused("STOP_FAILED")
 
 
-def _restart(value: dict[str, Any]) -> None:
+def _restart(value: HostOperationRecord) -> None:
     if backup._source_manifest() != value["expected_manifest_sha256"] or (
             _unit_hashes(value["active_units"]) != value["unit_hashes"]) or (
             not _unit_states_unchanged(value, include_active=False)):
@@ -680,7 +683,7 @@ def _restart(value: dict[str, Any]) -> None:
     _ready(value)
 
 
-def _ready(value: dict[str, Any]) -> None:
+def _ready(value: HostOperationRecord) -> None:
     if tuple(value["running_containers"]) not in (
             backup.COMPOSE_SERVICES[:2], backup.COMPOSE_SERVICES):
         return
@@ -705,7 +708,7 @@ def _ready(value: dict[str, Any]) -> None:
     raise Refused("HUB_UNHEALTHY")
 
 
-def _reconcile_archive(value: dict[str, Any]) -> backup.ArchiveSummary | None:
+def _reconcile_archive(value: HostOperationRecord) -> backup.ArchiveSummary | None:
     """Find the one pre-pinned archive; remove only its incomplete own files."""
     if not os.path.lexists(backup.OUTPUT):
         return None
@@ -738,7 +741,7 @@ def _reconcile_archive(value: dict[str, Any]) -> backup.ArchiveSummary | None:
     return backup.verify(identity)["archive"]
 
 
-def _portable_images(value: dict[str, Any]) -> dict[str, dict[str, str]]:
+def _portable_images(value: HostOperationRecord) -> dict[str, images.InstalledImage]:
     try:
         installed = images._installed_images(value["layout"])
     except (images.Refused, images.backup.Refused, OSError,
@@ -752,7 +755,7 @@ def _portable_images(value: dict[str, Any]) -> dict[str, dict[str, str]]:
     return installed
 
 
-def _portable_receipt(value: dict[str, Any], artifact: images.ImageManifest) -> images.PortableReceipt:
+def _portable_receipt(value: HostOperationRecord, artifact: images.ImageManifest) -> images.PortableReceipt:
     host = backup._record(value["archive_id"])
     if (artifact["id"] != value["archive_id"] or
             artifact["host_archive_sha256"] != host["sha256"] or
@@ -882,7 +885,7 @@ def _worker(identity: str, *, recovery: bool) -> None:
                 return
             if error is None and "portable_images" in value:
                 try:
-                    export_options = {"expected_installed": value["portable_images"]}
+                    export_options: ExportOptions = {"expected_installed": value["portable_images"]}
                     if "unit_states" in value:
                         export_options["expected_unit_hashes"] = {
                             name: state["sha256"]
@@ -918,7 +921,7 @@ def _spawn(action: str, identity: str, *, portable: bool = False) -> None:
         raise Refused("SPAWN_FAILED")
 
 
-def start(identity: str, expected_manifest: str, *, portable: bool = False) -> dict[str, Any]:
+def start(identity: str, expected_manifest: str, *, portable: bool = False) -> PublicOperation:
     _require_root()
     if portable:
         _require_portable_source_platform()
@@ -982,12 +985,12 @@ def start(identity: str, expected_manifest: str, *, portable: bool = False) -> d
         return _public(value)
 
 
-def status(identity: str) -> dict[str, Any]:
+def status(identity: str) -> PublicOperation:
     _require_root()
     return _public(_record(_id(identity)))
 
 
-def portable_status(identity: str) -> dict[str, Any]:
+def portable_status(identity: str) -> PublicOperation:
     _require_root()
     value = _record(_id(identity))
     if "portable_images" not in value:
@@ -995,7 +998,7 @@ def portable_status(identity: str) -> dict[str, Any]:
     return {**_public(value), "image_receipt": value["image_receipt"]}
 
 
-def list_operations() -> dict[str, Any]:
+def list_operations() -> OperationList:
     _require_root()
     if not os.path.lexists(STATE_DIR):
         return {"ok": True, "protocol": PROTOCOL, "operations": []}
@@ -1009,7 +1012,7 @@ def list_operations() -> dict[str, Any]:
     return {"ok": True, "protocol": PROTOCOL, "operations": records[:LIST_LIMIT]}
 
 
-def recover(identity: str) -> dict[str, Any]:
+def recover(identity: str) -> PublicOperation:
     _require_root()
     identity = _id(identity)
     with _global_lock():
@@ -1041,6 +1044,7 @@ def recover(identity: str) -> dict[str, Any]:
 
 
 def main(argv: list[str]) -> int:
+    result: PublicOperation | OperationList
     try:
         if len(argv) == 3 and argv[0] == "start":
             result = start(argv[1], argv[2])

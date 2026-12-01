@@ -96,6 +96,13 @@ MIN_FREE = backup.MIN_FREE
 
 # Docker configuration blobs have an intentionally open JSON schema. The archive
 # envelope, platform, file tables and portable receipts below are closed records.
+
+class InstalledImage(TypedDict):
+    container_id: str
+    image_id: str
+    rootfs_sha256: str
+
+
 DockerConfig: TypeAlias = dict[str, Any]
 FileTable: TypeAlias = dict[str, tuple[int, str]]
 Offsets: TypeAlias = dict[str, int]
@@ -221,7 +228,7 @@ def _rootfs_digest(layers: object) -> str:
     return hashlib.sha256("\n".join(layers).encode("ascii")).hexdigest()
 
 
-def _installed_images(layout: str) -> dict[str, dict[str, str]]:
+def _installed_images(layout: str) -> dict[str, InstalledImage]:
     """Require each running managed container to use its local tagged image."""
     state = backup.plan()
     if state["layout"] != layout:
@@ -231,7 +238,7 @@ def _installed_images(layout: str) -> dict[str, dict[str, str]]:
         services.append("ssh-gateway")
     if state["running_containers"] != services:
         raise Refused("STACK_NOT_READY")
-    result = {}
+    result: dict[str, InstalledImage] = {}
     for service in services:
         ids = _capture(["ps", "--quiet", "--filter",
                         "label=com.docker.compose.project=sovagrid", "--filter",
@@ -1346,7 +1353,7 @@ def verify(identity: str, *, require_receipt: bool = False) -> ImageReply:
         os.close(directory_fd)
 
 
-def _create_locked(identity: str, *, expected_installed: dict[str, dict[str, str]] | None = None,
+def _create_locked(identity: str, *, expected_installed: dict[str, InstalledImage] | None = None,
                    expected_unit_hashes: dict[str, str] | None = None) -> ImageManifest:
     """Create a paired artifact while the caller owns candidate/public locks."""
     backup._require_root()
