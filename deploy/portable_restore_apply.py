@@ -13,6 +13,7 @@ intents; it is never resumed by blindly repeating external operations.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import ctypes
 import errno
 import fcntl
@@ -31,11 +32,11 @@ import time
 from typing import TYPE_CHECKING, Iterator, Mapping, Protocol, cast
 
 if TYPE_CHECKING:
-    from deploy.portable_restore_api import PublicWebAPI, ImageInputsAPI, CoreAPI, ExporterAPI, RestoreAPI, RetryAPI, RuntimeAPI
+    from deploy.portable_restore_api import PublicWebAPI, ImageMetadataAPI, StagedImageInputsAPI, LiveImageInputsAPI, CoreAPI, ExporterAPI, RestoreAPI, RetryAPI, RuntimeAPI
     from deploy.host_backup import ArchiveManifest
     from deploy.host_image_export import ImageManifest, ImagePlatform, UnitState
     from deploy.public_web import PublicConfig
-    from deploy.portable_restore_types import (RetryStatus, RetryReply, ApplyPreview, ApplyStatus, Desired, EnablementLink, ImageDesired, Proof, Resource, ResourceEntry, ResourcePlan, Step, Transaction, TreeProof)
+    from deploy.portable_restore_types import (ImageContent, RetryStatus, RetryReply, ApplyPreview, ApplyStatus, Desired, EnablementLink, ImageDesired, Proof, Resource, ResourceEntry, ResourcePlan, Step, Transaction, TreeProof)
 import uuid
 
 
@@ -880,6 +881,21 @@ class Identities:
             raise Refused("RESTORE_IDENTITY_CHANGED")
 
 
+@dataclass
+class ImageMetadata:
+    images: ImageContent
+    platforms: dict[str, ImagePlatform]
+    runtime_ids: dict[str, list[str]]
+
+
+@dataclass
+class RecoveryImageInputs(ImageMetadata):
+    exporter: ExporterAPI
+    stage_fd: int
+    root_uid: int
+    root_gid: int
+
+
 class Images:
     """Import from a retained verified tar FD and undo only matching local tags."""
 
@@ -887,8 +903,9 @@ class Images:
     SERVICES = frozenset(("hub", "web", "ssh-gateway"))
     CONFIG = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
-    def __init__(self, inputs: ImageInputsAPI) -> None:
-        self.inputs = inputs
+    def __init__(self, inputs: ImageMetadataAPI, *, staged: StagedImageInputsAPI | None = None,
+                 live: LiveImageInputsAPI | None = None) -> None:
+        self.inputs, self.staged, self.live = inputs, staged, live
         self._converted_cache: tuple[tuple[tuple[str, str], ...], dict[str, list[str]]] | None = None
 
     @staticmethod
@@ -968,15 +985,25 @@ class Images:
                 len(_canonical(proof)) > MAX_PROOF):
             raise Refused("INVALID_RESTORE_PROOF")
 
+    def _staged_inputs(self) -> StagedImageInputsAPI:
+        # Runtime recovery provides its typed staging record. Metadata-only
+        # Compose checks do not request re-export scratch resources.
+        return cast("StagedImageInputsAPI", self.staged)
+
+    def _live_inputs(self) -> LiveImageInputsAPI:
+        # Runtime.prepare/execute already require live Inputs before dispatch.
+        return cast("LiveImageInputsAPI", self.live)
+
     def _scratch(self) -> int:
         """An anonymous file cannot survive process death or replace any path."""
         if not getattr(os, "O_TMPFILE", 0):
             raise Refused("RESTORE_IMAGE_REEXPORT_UNAVAILABLE")
-        uid, gid = self.inputs.root_uid, self.inputs.root_gid
-        _private(os.fstat(self.inputs.stage_fd), directory=True, uid=uid, gid=gid)
+        staged = self._staged_inputs()
+        uid, gid = staged.root_uid, staged.root_gid
+        _private(os.fstat(staged.stage_fd), directory=True, uid=uid, gid=gid)
         try:
             fd = os.open(".", os.O_RDWR | os.O_CLOEXEC | os.O_TMPFILE, 0o600,
-                         dir_fd=self.inputs.stage_fd)
+                         dir_fd=staged.stage_fd)
         except OSError as exc:
             raise Refused("RESTORE_IMAGE_REEXPORT_UNAVAILABLE") from exc
         try:
@@ -990,11 +1017,12 @@ class Images:
             raise
 
     def _space(self) -> None:
+        staged = self._staged_inputs()
         try:
-            info = os.fstatvfs(self.inputs.stage_fd)
+            info = os.fstatvfs(staged.stage_fd)
         except OSError as exc:
             raise Refused("RESTORE_DISK_SPACE") from exc
-        if info.f_bavail * info.f_frsize < self.inputs.exporter.MAX_IMAGE_BYTES + self.inputs.exporter.MIN_FREE:
+        if info.f_bavail * info.f_frsize < staged.exporter.MAX_IMAGE_BYTES + staged.exporter.MIN_FREE:
             raise Refused("RESTORE_DISK_SPACE")
 
     def _converted_ids(self) -> dict[str, list[str]]:
@@ -1008,7 +1036,7 @@ class Images:
             raise Refused("RESTORE_IMAGE_CHANGED")
         self._space()
         descriptor = self._scratch()
-        exporter = self.inputs.exporter
+        exporter = self._staged_inputs().exporter
         try:
             deadline = time.monotonic() + exporter.MAX_IMAGE_SECONDS
             exporter._save_images(["sovagrid-" + name + ":local" for name in sorted(services)],
@@ -1088,7 +1116,7 @@ class Images:
 
     def prepare(self, step: Step) -> Proof:
         services = self._desired(step)
-        self.inputs.unchanged()
+        self._live_inputs().unchanged()
         if self._tags():
             raise Refused("RESTORE_IMAGE_EXISTS")
         self._space()
@@ -1103,14 +1131,15 @@ class Images:
         self._proof(proof, services)
         if self.prepare(step) != proof:
             raise Refused("RESTORE_IMAGE_CHANGED")
-        os.lseek(self.inputs.images_fd, 0, os.SEEK_SET)
+        live = self._live_inputs()
+        os.lseek(live.images_fd, 0, os.SEEK_SET)
         try:
-            result = subprocess.run([*self.DOCKER, "image", "load"], stdin=self.inputs.images_fd,
+            result = subprocess.run([*self.DOCKER, "image", "load"], stdin=live.images_fd,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     timeout=1200, check=False, env=self._environment())
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Refused("RESTORE_IMAGE_LOAD_FAILED") from exc
-        self.inputs.unchanged()
+        self._live_inputs().unchanged()
         if result.returncode:
             raise Refused("RESTORE_IMAGE_LOAD_FAILED")
 

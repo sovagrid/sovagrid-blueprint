@@ -725,7 +725,7 @@ class ImageAdapterTest(unittest.TestCase):
             platforms={service: value["platform"] for service, value in self.services.items()},
             runtime_ids={service: value["runtime_ids"] for service, value in self.services.items()},
             unchanged=lambda: None)
-        self.driver = apply.Images(self.inputs)
+        self.driver = apply.Images(self.inputs, staged=self.inputs, live=self.inputs)
         self.step = {"kind": "images", "resource": "sovagrid-compose-images", "desired": {"services": self.services}}
         self.tags = {}
         self.removed = []
@@ -943,7 +943,7 @@ class ImageConversionProofTest(unittest.TestCase):
         self.inputs = SimpleNamespace(stage_fd=stage_fd, root_uid=os.getuid(), root_gid=os.getgid(),
             exporter=self.exporter, images={"exported_configs": self.configs, "rootfs_sha256": self.rootfs},
             platforms=self.platforms, runtime_ids={name: [value] for name, value in self.configs.items()})
-        self.driver = apply.Images(self.inputs)
+        self.driver = apply.Images(self.inputs, staged=self.inputs, live=self.inputs)
         self.services = {name: {"config": value, "runtime_ids": [value],
             "rootfs_sha256": self.rootfs[name], "platform": self.platforms[name]} for name, value in self.configs.items()}
         for patcher in (patch.object(self.driver, "_capture", side_effect=self.capture),

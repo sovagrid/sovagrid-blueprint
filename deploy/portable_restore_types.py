@@ -423,3 +423,8 @@ class CleanPlanView(TypedDict):
     blockers: list[str]
     target_ready: bool
     target_empty: bool
+
+
+class ImageContent(TypedDict):
+    exported_configs: dict[str, str]
+    rootfs_sha256: dict[str, str]

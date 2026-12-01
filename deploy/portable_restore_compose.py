@@ -23,7 +23,6 @@ import ssl
 import subprocess
 import time
 import urllib.request
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, TypedDict, cast
 
 if TYPE_CHECKING:
@@ -56,7 +55,7 @@ class Compose:
         self.labels = {LABEL: plan["id"], REVIEW_LABEL: plan["bindings"]["apply_review_sha256"]}
         self.services = plan["compose_services"]
         self.images = plan["images"]
-        self.image_adapter: Images = image_adapter or core.Images(SimpleNamespace(
+        self.image_adapter: Images = image_adapter or core.Images(core.ImageMetadata(
             images={"exported_configs": {name: value["config"] for name, value in self.images.items()},
                     "rootfs_sha256": {name: value["rootfs_sha256"] for name, value in self.images.items()}},
             platforms={name: value["platform"] for name, value in self.images.items()},

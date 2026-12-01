@@ -31,6 +31,9 @@ if TYPE_CHECKING:
         Fence,
         Identities,
         Images,
+        Inputs,
+        ImageMetadata,
+        RecoveryImageInputs,
         Journal,
         Publisher,
         Services,
@@ -41,6 +44,7 @@ if TYPE_CHECKING:
     from deploy.portable_restore_compose import Compose
     from deploy.public_web import PublicWeb, PublicWebError
     from deploy.portable_restore_types import (
+        ImageContent,
         ApplyStatus,
         ApplyPreview,
         ResourcePlan,
@@ -75,6 +79,12 @@ class CoreAPI(Protocol):
 
     @property
     def Images(self) -> type[Images]: ...
+
+    @property
+    def ImageMetadata(self) -> type[ImageMetadata]: ...
+
+    @property
+    def RecoveryImageInputs(self) -> type[RecoveryImageInputs]: ...
 
     @property
     def Journal(self) -> type[Journal]: ...
@@ -375,13 +385,16 @@ class WorkerAPI(Protocol):
     def compose_args(self, source: Path) -> tuple[list[str], dict[str, str]]: ...
 
 
-class ImageInputsAPI(Protocol):
+class ImageMetadataAPI(Protocol):
     @property
-    def images(self) -> ImageManifest: ...
+    def images(self) -> ImageContent: ...
     @property
     def platforms(self) -> dict[str, ImagePlatform]: ...
     @property
     def runtime_ids(self) -> dict[str, list[str]]: ...
+
+
+class StagedImageInputsAPI(Protocol):
     @property
     def exporter(self) -> ExporterAPI: ...
     @property
@@ -390,6 +403,9 @@ class ImageInputsAPI(Protocol):
     def root_gid(self) -> int: ...
     @property
     def stage_fd(self) -> int: ...
+
+
+class LiveImageInputsAPI(Protocol):
     @property
     def images_fd(self) -> int: ...
     def unchanged(self, *, hash_contents: bool = False) -> None: ...
@@ -440,3 +456,10 @@ if TYPE_CHECKING:
     _public_web_api: PublicWebAPI = public_web
     _target_api: TargetAPI = portable_restore_target
     _worker_api: WorkerAPI = remote_update_worker
+
+
+if TYPE_CHECKING:
+    def _check_image_capabilities(inputs: Inputs) -> None:
+        _metadata: ImageMetadataAPI = inputs
+        _staged: StagedImageInputsAPI = inputs
+        _live: LiveImageInputsAPI = inputs

@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import stat
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Mapping, cast
 
 if TYPE_CHECKING:
@@ -148,14 +147,14 @@ class Runtime:
             {resource["target"] for resource in plan["resources"]}, uid=restore.backup.ROOT_UID)
         self.identities: Identities = core.Identities(plan["id"])
         self.queue: Queue = queue.Queue(restore, core, plan, inputs=inputs)
-        image_inputs = inputs or SimpleNamespace(
+        image_inputs = inputs or core.RecoveryImageInputs(
             images={"exported_configs": {name: value["config"] for name, value in plan["images"].items()},
                     "rootfs_sha256": {name: value["rootfs_sha256"] for name, value in plan["images"].items()}},
             platforms={name: value["platform"] for name, value in plan["images"].items()},
             runtime_ids={name: value["runtime_ids"] for name, value in plan["images"].items()},
             exporter=cast("ExporterAPI", restore._sibling("host_image_export.py", "_sovagrid_restore_reexport")),
             stage_fd=journal.fd, root_uid=restore.backup.ROOT_UID, root_gid=restore.backup.ROOT_GID)
-        self.images: Images = core.Images(image_inputs)
+        self.images: Images = core.Images(image_inputs, staged=image_inputs, live=inputs)
         self.services: Services = core.Services(restore.backup.ROOT, plan["unit_states"],
                                       uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID)
         self.reload = Reload(core, self.services, plan["unit_states"])
