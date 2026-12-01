@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from typing import TYPE_CHECKING, Protocol, TypedDict
+
+if TYPE_CHECKING:
+    from deploy.remote_agent import Enrollment, Refuse
 
 from deploy.remote_agent_types import EnrollmentState
 
@@ -46,3 +49,13 @@ class SSHUser(TypedDict):
     group: int
     extra_groups: list[int]
     env: dict[str, str]
+
+
+class InstalledEnrollment(Protocol):
+    Enrollment: type[Enrollment]
+    Refuse: type[Refuse]
+
+
+if TYPE_CHECKING:
+    from deploy import remote_agent as _installed
+    _installed_contract: InstalledEnrollment = _installed

@@ -26,7 +26,8 @@ if TYPE_CHECKING:
     from deploy.agent_features import FeatureError, FeatureManager
     from deploy.remote_agent import Enrollment
     from deploy.remote_agent_types import BundleManifest, DataDirectory, FeatureState, ShellAccount
-    from deploy.uninstall_types import AgentReference, RemovalReply, RemovalRequest, RemovalState
+    from deploy.uninstall_types import (AgentReference, InstalledEnrollment, RemovalReply,
+                                       RemovalRequest, RemovalState)
 
 
 JOURNAL = "/var/lib/sovagrid-agent-enrollment"
@@ -339,7 +340,7 @@ class AgentRemoval:
         finally:
             os.close(fd)
 
-    def load_helper(self, state: RemovalState) -> types.ModuleType:
+    def load_helper(self, state: RemovalState) -> InstalledEnrollment:
         manifest_raw = self.read(MANIFEST, mode=0o644, limit=512 * 1024)
         require(digest(manifest_raw) == state.get("source_manifest_sha256"), "SOURCE_CHANGED")
         manifest = read_json(manifest_raw)
@@ -349,7 +350,7 @@ class AgentRemoval:
         helper = types.ModuleType("sovagrid_verified_installed_enrollment")
         helper.__file__ = str(self.path(HELPER))
         exec(compile(helper_raw, helper.__file__, "exec"), helper.__dict__)
-        return helper
+        return cast('InstalledEnrollment', helper)
 
     def assert_supported(self) -> None:
         for path in UNSUPPORTED:
