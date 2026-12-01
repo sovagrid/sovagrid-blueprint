@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
 """Exercise ordinary run.sh's local uninstall layout selection."""
+import io
 import json
 import os
 from pathlib import Path
@@ -104,3 +105,43 @@ class UninstallEntryPointTest(unittest.TestCase):
                 self.assertEqual(uninstall.cleanup_old_programs(plan=False), 0)
                 self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual(source.call_count, 3)
+
+    def test_removed_hub_accepts_explicit_legacy_account_review(self):
+        with (patch.object(uninstall.os, 'geteuid', return_value=0),
+              patch.object(uninstall.os.path, 'lexists', return_value=False),
+              patch.object(uninstall, 'ensure_no_runtime'),
+              patch.object(uninstall, 'service_accounts_only', return_value=0) as cleanup):
+            self.assertEqual(uninstall.main(['--plan', '--remove-legacy-service-accounts']), 0)
+        cleanup.assert_called_once_with(plan=True, remove_legacy=True)
+
+    def test_stale_account_cleanup_requires_confirmation_and_preserves_workspace(self):
+        selected = {'users': [{'name': 'sovagrid-hub'}], 'groups': []}
+        workspace = Path('/var/lib/sovagrid-agent')
+        for answer, expected in [('cancel\n', False), ('REMOVE SOVAGRID\n', True)]:
+            with self.subTest(answer=answer), \
+                    patch.object(uninstall, 'ensure_no_runtime'), \
+                    patch.object(uninstall.hub.installed, 'installation_lock', side_effect=nullcontext), \
+                    patch.object(uninstall.hub.accounts, 'review', return_value=selected), \
+                    patch.object(uninstall.hub.accounts, 'display'), \
+                    patch.object(uninstall.hub.accounts, 'check') as checked, \
+                    patch.object(uninstall.hub.accounts, 'retained_paths', return_value=(workspace,)), \
+                    patch.object(uninstall.hub, 'remove_local') as remove, \
+                    patch('builtins.open', side_effect=[io.StringIO(answer), io.StringIO()]):
+                self.assertEqual(uninstall.service_accounts_only(plan=False, remove_legacy=True), 0)
+            if expected:
+                checked.assert_called_once_with(selected, stopped=True)
+                remove.assert_called_once_with([], [], (workspace,), account_plan=selected)
+            else:
+                checked.assert_not_called()
+                remove.assert_not_called()
+
+    def test_stale_account_review_change_refuses_before_removal(self):
+        selected = {'users': [{'name': 'sovagrid-hub'}], 'groups': []}
+        with (patch.object(uninstall, 'ensure_no_runtime'),
+              patch.object(uninstall.hub.installed, 'installation_lock', side_effect=nullcontext),
+              patch.object(uninstall.hub.accounts, 'review', side_effect=[selected, {'users': [], 'groups': []}]),
+              patch.object(uninstall.hub.accounts, 'display'),
+              patch.object(uninstall.hub, 'remove_local') as remove):
+            with self.assertRaisesRegex(uninstall.Refused, 'изменился'):
+                uninstall.service_accounts_only(plan=False, remove_legacy=True)
+        remove.assert_not_called()

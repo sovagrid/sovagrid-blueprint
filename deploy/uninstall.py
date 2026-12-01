@@ -111,6 +111,35 @@ def cleanup_old_programs(*, plan: bool) -> int:
     return 0
 
 
+def service_accounts_only(*, plan: bool, remove_legacy: bool) -> int:
+    """Finish checked account cleanup after an earlier uninstaller removed Hub."""
+    ensure_no_runtime()
+    selected = hub.accounts.review(remove_legacy=remove_legacy)
+    hub.accounts.display(selected)
+    if not selected['users'] and not selected['groups']:
+        print('SovaGrid: Установка уже удалена или не выполнялась. Сохранённые данные оставлены на месте.')
+        return 0
+    with hub.installed.installation_lock():
+        ensure_no_runtime()
+        if selected != hub.accounts.review(remove_legacy=remove_legacy):
+            raise Refused('Список служебных аккаунтов изменился. Получите новый план.')
+        if plan:
+            return 0
+        with (open('/dev/tty', encoding='utf-8') as reader,
+              open('/dev/tty', 'w', encoding='utf-8') as writer):
+            writer.write('Для удаления перечисленных служебных аккаунтов введите REMOVE SOVAGRID: ')
+            writer.flush()
+            if reader.readline().strip() != 'REMOVE SOVAGRID':
+                print('Удаление отменено.')
+                return 0
+        ensure_no_runtime()
+        hub.accounts.check(selected, stopped=True)
+        retained = hub.accounts.retained_paths(selected)
+        hub.remove_local([], [], retained, account_plan=selected)
+    print('SovaGrid: Служебные аккаунты удалены. Рабочие файлы сохранены.')
+    return 0
+
+
 def agent_only(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description='Удалить управляемый Agent с этого сервера')
     parser.add_argument('--plan', action='store_true', help='проверить Agent и показать план удаления')
@@ -163,6 +192,11 @@ def main(argv: list[str]) -> int:
             return hub.main(argv)
         if agent_present:
             raise Refused('На хосте есть только Agent. Для его удаления укажите --uninstall --agent-only')
+        legacy_flag = '--remove-legacy-service-accounts'
+        remove_legacy = legacy_flag in argv
+        if argv.count(legacy_flag) > 1:
+            raise Refused('Повторный параметр удаления старых аккаунтов')
+        argv = [argument for argument in argv if argument != legacy_flag]
         if argv not in ([], ['--plan']):
             raise Refused('Для проверки удалённой установки доступны --uninstall и --uninstall --plan')
         ensure_no_runtime()
@@ -170,10 +204,10 @@ def main(argv: list[str]) -> int:
             if agent_mode:
                 raise Refused('На хосте остались программы управления VPN. Запустите --uninstall --plan.')
             return cleanup_old_programs(plan=argv == ['--plan'])
-        print('SovaGrid: Установка уже удалена или не выполнялась. Сохранённые данные оставлены на месте.')
-        return 0
+        return service_accounts_only(plan=argv == ['--plan'], remove_legacy=remove_legacy)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError, Refused,
-            hub.UninstallError, hub.installed.UpdateFailure) as error:
+            hub.UninstallError, hub.installed.UpdateFailure, hub.accounts.AccountError,
+            hub.recovery.RecoveryError) as error:
         print(f'SovaGrid: {error}', file=sys.stderr)
         return 1
 
