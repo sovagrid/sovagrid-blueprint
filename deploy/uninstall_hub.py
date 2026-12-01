@@ -18,6 +18,7 @@ import base64
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 import hashlib
+import grp
 import json
 import os
 from pathlib import Path
@@ -364,6 +365,24 @@ def root_identities(roots: Sequence[Path]) -> list[tuple[Path, int, int]]:
     return identities
 
 
+def reviewed_tunnel_group(ledger: enrollment.Enrollment) -> recovery.TunnelGroup | None:
+    """Use the enrollment engine's existing creation proof, never a name match."""
+    state = ledger.hub_state()
+    record = state.get('group') if state is not None else None
+    if record is None:
+        return None
+    need(record['name'] == enrollment.HUB_GROUP and type(record['gid']) is int and
+         64200 <= record['gid'] < 65000, 'Неверный владелец группы SSH-туннелей')
+    actual = accounts.group(record['name'])
+    need(actual is not None and actual.gr_gid == record['gid'] and not actual.gr_mem and
+         [entry.gr_name for entry in grp.getgrall() if entry.gr_gid == record['gid']] == [record['name']],
+         'Группа SSH-туннелей не соответствует журналу установок')
+    assert state is not None
+    need(all(entry.pw_name in state['accounts'] for entry in pwd.getpwall()
+             if entry.pw_gid == record['gid']), 'Группу SSH-туннелей использует другой пользователь')
+    return {'name': record['name'], 'gid': record['gid'], 'pending': False, 'removed': False}
+
+
 def stop_local(units: Sequence[Path], containers: Sequence[str], network: str | None,
                ledger: enrollment.Enrollment, agents: Sequence[Agent]) -> None:
     # Stop the specific authorizations only after all remote removals are proven.
@@ -407,8 +426,9 @@ def stop_local(units: Sequence[Path], containers: Sequence[str], network: str | 
 
 
 def remove_local(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Path] = (),
-                 *, external: object = None, account_plan: accounts.RemovalPlan | None = None) -> None:
-    state = recovery.prepare(units, roots, retained, BACKUPS, external, account_plan)
+                 *, external: object = None, account_plan: accounts.RemovalPlan | None = None,
+                 tunnel_group: recovery.TunnelGroup | None = None) -> None:
+    state = recovery.prepare(units, roots, retained, BACKUPS, external, account_plan, tunnel_group)
     recovery.complete(state, execute)
 
 
@@ -418,6 +438,9 @@ def resume_local(plan: bool) -> int:
     print('Пути: ' + ', '.join(record['path'] for record in state['roots']))
     if 'accounts' in state:
         accounts.display(state['accounts'])
+    if 'tunnel_group' in state:
+        print(f'Удаляемая группа SSH-туннелей: {state["tunnel_group"]["name"]} '
+              f'GID={state["tunnel_group"]["gid"]}')
     if plan:
         return 0
     with (open('/dev/tty', encoding='utf-8') as reader,
@@ -489,6 +512,7 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
         return runtime_roots(layout, keep_routing=routing is not None, vpn_programs=programs)
 
     roots = planned_roots()
+    tunnel_group = reviewed_tunnel_group(ledger)
     account_plan = accounts.review(shared_agent=layout is not None and layout.external is not None,
                                    remove_legacy=remove_legacy_accounts)
     retained = tuple(dict.fromkeys([*(layout.retained_paths if layout is not None else ()),
@@ -519,6 +543,8 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
     mode = 'Hub-only' if layout is not None else 'Hub'
     print(f'{mode}: служб {len(units)}, контейнеров {len(containers)}, удалённых Agent {len(agents)}.')
     accounts.display(account_plan)
+    if tunnel_group is not None:
+        print(f'Удаляемая группа SSH-туннелей: {tunnel_group["name"]} GID={tunnel_group["gid"]}')
     print('Удаляемые службы: ' + (', '.join(path.name for path in units) or 'нет'))
     print('Удаляемые пути: ' + ', '.join(map(str, roots)))
     print(f'Копии из {BACKUPS} будут перенесены в отдельный каталог рядом. '
@@ -549,6 +575,7 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
     # the backend. Existing database files remain in place if any target fails.
     def check_local(database: sqlite3.Connection) -> None:
         accounts.check(account_plan)
+        need(reviewed_tunnel_group(ledger) == tunnel_group, 'Группа SSH-туннелей изменилась. Получите новый план.')
         if layout is not None:
             layout_matches = hub_only.inspect(manifest, cast(str, manifest_digest)) == layout
         else:
@@ -576,10 +603,12 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
          'Каталоги установки изменились после остановки Hub')
     if layout is not None:
         layout.recheck_external()
+    need(reviewed_tunnel_group(ledger) == tunnel_group, 'Группа SSH-туннелей изменилась после остановки Hub')
     if layout is None:
-        remove_local(units, roots, retained, account_plan=account_plan)
+        remove_local(units, roots, retained, account_plan=account_plan, tunnel_group=tunnel_group)
     else:
-        remove_local(units, roots, retained, external=layout.external, account_plan=account_plan)
+        remove_local(units, roots, retained, external=layout.external, account_plan=account_plan,
+                     tunnel_group=tunnel_group)
     if layout is not None:
         layout.recheck_external()
     print('Hub и управляемые Agent удалены. Пользовательские файлы и резервные копии сохранены.')

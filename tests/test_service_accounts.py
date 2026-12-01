@@ -31,6 +31,7 @@ class ServiceAccountsTest(unittest.TestCase):
         self.groups = {}
         self.calls = []
         self.fail_after_userdel = False
+        self.fail_after_groupdel = False
         self.auto_delete_group = False
         self.running = set()
         self.stack = ExitStack()
@@ -107,6 +108,9 @@ class ServiceAccountsTest(unittest.TestCase):
         elif argv[0] == 'groupdel':
             self.assertEqual(len(argv), 2)
             self.groups.pop(name)
+            if self.fail_after_groupdel:
+                self.fail_after_groupdel = False
+                raise subprocess.CalledProcessError(1, argv)
         else:
             self.fail(f'unexpected account command: {argv}')
         return b''
@@ -410,6 +414,74 @@ class ServiceAccountsTest(unittest.TestCase):
             with self.assertRaisesRegex(accounts.AccountError, 'Группа ещё используется'):
                 accounts.cleanup(accounts.review(), self.command, lambda: None)
         self.assertIn('sovagrid-hub', self.users)
+
+    def test_tunnel_group_preview_requires_existing_enrollment_provenance(self):
+        ledger = unittest.mock.Mock()
+        ledger.hub_state.return_value = {'accounts': {}, 'group': None}
+        self.add_group('sovagrid-tunnel', 64200)
+        self.assertIsNone(hub.reviewed_tunnel_group(ledger))
+        ledger.hub_state.return_value = {'accounts': {'sg-tunnel': {'uid': 64201}},
+                                         'group': {'name': 'sovagrid-tunnel', 'gid': 64200}}
+        self.add_user('sg-tunnel', 64201, 64200)
+        plan = hub.reviewed_tunnel_group(ledger)
+        self.assertEqual(plan, {'name': 'sovagrid-tunnel', 'gid': 64200, 'pending': False, 'removed': False})
+        self.add_user('foreign', 22001, 64200)
+        with self.assertRaisesRegex(hub.UninstallError, 'другой пользователь'):
+            hub.reviewed_tunnel_group(ledger)
+        self.users.pop('foreign')
+        self.add_group('sovagrid-tunnel', 64200, ['foreign'])
+        with self.assertRaisesRegex(hub.UninstallError, 'не соответствует'):
+            hub.reviewed_tunnel_group(ledger)
+
+    def test_tunnel_group_checks_drift_primary_users_and_running_gids_after_stop(self):
+        self.add_group('sovagrid-tunnel', 64200)
+        record = {'name': 'sovagrid-tunnel', 'gid': 64200, 'pending': False, 'removed': False}
+        self.add_user('foreign', 22001, 64200)
+        with self.assertRaisesRegex(hub.recovery.RecoveryError, 'другой пользователь'):
+            hub.recovery.check_tunnel_group(record)
+        self.users.clear()
+        self.add_group('sovagrid-tunnel', 64201)
+        with self.assertRaisesRegex(hub.recovery.RecoveryError, 'изменилась'):
+            hub.recovery.check_tunnel_group(record)
+        self.add_group('sovagrid-tunnel', 64200)
+        with patch.object(accounts, 'group_processes', return_value=[999]):
+            with self.assertRaisesRegex(hub.recovery.RecoveryError, 'процесс'):
+                hub.recovery.check_tunnel_group(record)
+        self.assertIn('sovagrid-tunnel', self.groups)
+
+    def test_tunnel_group_lost_groupdel_reply_resumes_before_removing_ledger(self):
+        self.add_group('sovagrid-tunnel', 64200)
+        record = {'name': 'sovagrid-tunnel', 'gid': 64200, 'pending': False, 'removed': False}
+        ledger_path = self.root / 'hub-enrollment'
+        ledger_path.mkdir()
+        (ledger_path / 'state.json').write_text('existing enrollment proof')
+        mountinfo = self.root / 'mountinfo'
+        mountinfo.write_text('')
+        with patch.object(hub.recovery, 'STATE', self.root / 'recovery.json'), \
+             patch.object(hub.recovery, 'MOUNTINFO', mountinfo), \
+             patch.object(hub.recovery.installed, 'public_path', side_effect=lambda path, **_kw: Path(path).read_bytes()):
+            state = hub.recovery.prepare([], [ledger_path], [], self.root / 'absent-backups',
+                                         None, tunnel_group=record)
+            self.fail_after_groupdel = True
+            with self.assertRaises(subprocess.CalledProcessError):
+                hub.recovery.complete(state, self.command)
+            self.assertTrue(ledger_path.exists())
+            state = hub.recovery.read_state()
+            self.assertTrue(state['tunnel_group']['pending'])
+            self.assertFalse(state['tunnel_group']['removed'])
+            self.add_group('foreign', 64200)
+            with self.assertRaisesRegex(hub.recovery.RecoveryError, 'GID занят'):
+                hub.recovery.complete(state, self.command)
+            self.groups.clear()
+            hub.recovery.complete(state, lambda *argv, **kw: b'' if argv[0] == 'systemctl' else self.command(*argv, **kw))
+            self.assertFalse(ledger_path.exists())
+            self.assertFalse(hub.recovery.STATE.exists())
+            self.assertEqual(sum(call[0] == 'groupdel' for call in self.calls), 1)
+
+    def test_tunnel_group_recovery_rejects_noncanonical_names_and_ids(self):
+        for name, gid in (('root', 64200), ('sovagrid-tunnel', 0), ('sovagrid-tunnel', 65000)):
+            with self.subTest(name=name, gid=gid), self.assertRaises(hub.recovery.RecoveryError):
+                hub.recovery.parse_tunnel_group({'name': name, 'gid': gid, 'pending': False, 'removed': False})
 
 
 class ProcessProofTest(unittest.TestCase):

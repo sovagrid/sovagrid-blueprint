@@ -3,13 +3,15 @@
 """Resume checked file removal after the Hub and all its Agents have stopped."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast, overload
 
 import hashlib
+import grp
 import json
 import os
 from pathlib import Path
+import pwd
 import secrets
 import shutil
 import stat
@@ -58,8 +60,16 @@ class _RecoveryRequired(TypedDict):
     retained: list[RetainedEntry]
 
 
+class TunnelGroup(TypedDict):
+    name: str
+    gid: int
+    pending: bool
+    removed: bool
+
+
 class RecoveryState(_RecoveryRequired, total=False):
     accounts: accounts.RemovalPlan
+    tunnel_group: TunnelGroup
 
 
 class CommandExecutor(Protocol):
@@ -86,7 +96,8 @@ def digest(path: Path) -> str:
 
 def prepare(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Path],
             backups: Path, external: object,
-            account_plan: accounts.RemovalPlan | None = None) -> RecoveryState:
+            account_plan: accounts.RemovalPlan | None = None,
+            tunnel_group: TunnelGroup | None = None) -> RecoveryState:
     suffix = secrets.token_hex(12)
     moves = [(path, backups.parent.parent / f'sovagrid-workspaces-retained-{suffix}' / path.name)
              for path in retained]
@@ -99,6 +110,9 @@ def prepare(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Pat
     if account_plan is not None:
         state['version'] = 2
         state['accounts'] = account_plan
+    if tunnel_group is not None:
+        state['version'] = 2
+        state['tunnel_group'] = tunnel_group
     write_state(state, initial=True)
     return state
 
@@ -133,12 +147,59 @@ def read_state() -> RecoveryState:
     state = json.loads(raw)
     require(type(state) is dict and (
         state.get('version') == 1 and set(state) == {'version', 'external', 'units', 'roots', 'retained'} or
-        state.get('version') == 2 and set(state) == {'version', 'external', 'units', 'roots', 'retained', 'accounts'}),
+        state.get('version') == 2 and
+        {'version', 'external', 'units', 'roots', 'retained'} < set(state) <=
+        {'version', 'external', 'units', 'roots', 'retained', 'accounts', 'tunnel_group'}),
         'Неверный журнал удаления')
     result = cast(RecoveryState, state)
-    if result['version'] == 2:
+    if 'accounts' in result:
         result['accounts'] = accounts.parse_plan(result['accounts'])
+    if 'tunnel_group' in result:
+        result['tunnel_group'] = parse_tunnel_group(result['tunnel_group'])
     return result
+
+
+def parse_tunnel_group(value: object) -> TunnelGroup:
+    require(isinstance(value, dict) and set(value) == {'name', 'gid', 'pending', 'removed'},
+            'Неверное доказательство группы SSH-туннелей')
+    fields = cast(dict[str, object], value)
+    require(fields['name'] == 'sovagrid-tunnel' and type(fields['gid']) is int and
+            64200 <= fields['gid'] < 65000 and
+            type(fields['pending']) is bool and type(fields['removed']) is bool,
+            'Неверные параметры группы SSH-туннелей')
+    return cast(TunnelGroup, fields)
+
+
+def check_tunnel_group(record: TunnelGroup) -> None:
+    name, gid = record['name'], record['gid']
+    actual = accounts.group(name)
+    require(not any(entry.pw_gid == gid for entry in pwd.getpwall()),
+            'Группу SSH-туннелей использует другой пользователь')
+    require(not accounts.group_processes(gid), 'Группу SSH-туннелей ещё использует процесс')
+    if actual is None:
+        require((record['pending'] or record['removed']) and
+                not any(entry.gr_gid == gid for entry in grp.getgrall()),
+                'Группа SSH-туннелей исчезла или её GID занят')
+    else:
+        require(not record['removed'] and actual.gr_gid == gid and not actual.gr_mem and
+                [entry.gr_name for entry in grp.getgrall() if entry.gr_gid == gid] == [name],
+                'Группа SSH-туннелей изменилась')
+
+
+def remove_tunnel_group(record: TunnelGroup, execute: CommandExecutor, persist: Callable[[], None]) -> None:
+    check_tunnel_group(record)
+    if record['removed']:
+        return
+    if accounts.group(record['name']) is not None:
+        record['pending'] = True
+        persist()
+        execute('groupdel', record['name'])
+    require(accounts.group(record['name']) is None and
+            not any(entry.gr_gid == record['gid'] for entry in grp.getgrall()),
+            'Группа SSH-туннелей не удалена')
+    record['removed'] = True
+    record['pending'] = False
+    persist()
 
 
 @overload
@@ -172,6 +233,9 @@ def complete(state: RecoveryState, execute: CommandExecutor) -> None:
     account_plan = state.get('accounts')
     if account_plan is not None:
         accounts.check(account_plan, stopped=True)
+    tunnel_group = state.get('tunnel_group')
+    if tunnel_group is not None:
+        check_tunnel_group(tunnel_group)
     units = []
     for record in state['units']:
         path = existing(record)
@@ -202,6 +266,8 @@ def complete(state: RecoveryState, execute: CommandExecutor) -> None:
         print(f'Данные сохранены в {destination}')
     if account_plan is not None:
         accounts.cleanup(account_plan, execute, lambda: write_state(state))
+    if tunnel_group is not None:
+        remove_tunnel_group(tunnel_group, execute, lambda: write_state(state))
     for unit in units:
         unit.unlink()
     execute('systemctl', 'daemon-reload')
