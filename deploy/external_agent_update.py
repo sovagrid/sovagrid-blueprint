@@ -34,7 +34,62 @@ import stat
 import struct
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from types import ModuleType, TracebackType
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from typing import TypedDict
+    from deploy.remote_agent_types import BundleManifest, EnrollmentState, Transport
+    from deploy.promotion_types import ExternalSnapshot, PromotionReply
+
+    class ExternalReply(TypedDict, total=False):
+        protocol: int
+        hub_only: bool
+        current_hub_manifest_sha256: str
+        external_agent_manifest_sha256: str | None
+        candidate_manifest_sha256: str
+        external_agent_preserved: bool
+        tunnel_active: bool
+        idle_endpoint_present: bool
+        live_idle_ack_verified: bool
+        source_paths_to_change: list[dict[str, str]]
+        future_metadata_paths: list[str]
+        original_hub_compatibility: str
+        apply_supported: bool
+        apply_blockers: list[str]
+        explicit_review_required: bool
+        candidate_agent_file_count: int
+        archive_sha256: str
+        baseline_sha256: str
+        enrollment_sha256: str
+        review_sha256: str
+        metadata_paths_to_change: list[str]
+        live_gates_pending: list[str]
+        recovered: bool
+        trial_authorized: bool
+        request_id: str
+        phase: str
+        applied: bool
+        trial: bool
+        allowed: bool
+
+    class _LeaseFields(TypedDict):
+        protocol: int
+        scope: str
+        hub_epoch: str
+        expires_at: int
+        max_until: int
+        agent_idle_proven: bool
+
+    class LeaseReply(_LeaseFields, total=False):
+        lease_token: str
+
+    class TrialIdentity(TypedDict, total=False):
+        pid: int
+        ticks: int
+        invocation: str
+
 import tempfile
 import threading
 import time
@@ -81,7 +136,7 @@ TRIAL_AGENT_FILES = frozenset((
 ))
 
 
-def _module(name: str, filename: str):
+def _module(name: str, filename: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
     if spec is None or spec.loader is None:
         raise RuntimeError("MISSING_DEPENDENCY")
@@ -90,19 +145,27 @@ def _module(name: str, filename: str):
     return module
 
 
-update = _module("sovagrid_external_agent_hub_only_update", "hub_only_update.py")
-remote = _module("sovagrid_external_agent_enrollment", "remote_agent.py")
-recovery = _module("sovagrid_external_agent_recovery", "external_agent_recovery.py")
-operation = _module("sovagrid_external_agent_operation", "external_agent_operation.py")
-common = update.common
-promotion = update.promotion
+if TYPE_CHECKING:
+    from deploy import hub_only_update as update
+    from deploy import remote_agent as remote
+    from deploy import external_agent_recovery as recovery
+    from deploy import external_agent_operation as operation
+    common = update.common
+    promotion = update.promotion
+else:
+    update = _module("sovagrid_external_agent_hub_only_update", "hub_only_update.py")
+    remote = _module("sovagrid_external_agent_enrollment", "remote_agent.py")
+    recovery = _module("sovagrid_external_agent_recovery", "external_agent_recovery.py")
+    operation = _module("sovagrid_external_agent_operation", "external_agent_operation.py")
+    common = update.common
+    promotion = update.promotion
 
 
 class Refused(Exception):
     pass
 
 
-def need(condition: bool, code: str) -> None:
+def need(condition: object, code: str) -> None:
     if not condition:
         raise Refused(code)
 
@@ -114,7 +177,7 @@ def _watch_peer(connection: socket.socket) -> tuple[int, int, int]:
     raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                 struct.calcsize("3i"))
     need(len(raw) == struct.calcsize("3i"), "TRIAL_WATCH_PEER")
-    pid, uid, gid = struct.unpack("3i", raw)
+    pid, uid, gid = cast(tuple[int, int, int], struct.unpack("3i", raw))
     need(pid > 1, "TRIAL_WATCH_PEER")
     return pid, uid, gid
 
@@ -147,9 +210,9 @@ class TrialWatchServer:
     """
 
     def __init__(self, journal_sha256: str, *, group: int, agent_uid: int,
-                 journal_current, lease_active, agent_idle_proven,
-                 agent_peer_allowed, directory: Path = TRIAL_WATCH_DIR,
-                 owner: int = 0, committed_current=None):
+                 journal_current: Callable[[], str | None], lease_active: Callable[[], bool], agent_idle_proven: Callable[[], bool],
+                 agent_peer_allowed: Callable[[int, int, int], bool], directory: Path = TRIAL_WATCH_DIR,
+                 owner: int = 0, committed_current: Callable[[], bool] | None=None) -> None:
         need(isinstance(journal_sha256, str) and SHA.fullmatch(journal_sha256) is not None and
              type(group) is int and group >= 0 and type(agent_uid) is int and agent_uid >= 0,
              "TRIAL_WATCH_REQUEST")
@@ -405,7 +468,7 @@ class TrialWatchServer:
             self.thread.join(timeout=TRIAL_WATCH_TIMEOUT + 1)
 
 
-def _unique_pairs(pairs):
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         need(key not in value, "MANIFEST_INVALID")
@@ -414,7 +477,7 @@ def _unique_pairs(pairs):
 
 
 @contextlib.contextmanager
-def _promotion_lock():
+def _promotion_lock() -> Iterator[None]:
     """Share the existing lock; never create it during a read-only preview."""
     path = update.PROMOTION_LOCK
     need(not path.is_symlink(), "LOCK_UNSAFE")
@@ -453,7 +516,7 @@ def _exclusive_lock(path: Path) -> int:
         raise Refused("LOCK_UNAVAILABLE") from None
 
 
-def _manifest(root: Path) -> tuple[str, dict]:
+def _manifest(root: Path) -> tuple[str, BundleManifest]:
     """Read a manifest only after its whole source tree was verified."""
     path = root / "sovagrid-bundle.json"
     info = path.lstat()
@@ -465,16 +528,17 @@ def _manifest(root: Path) -> tuple[str, dict]:
     need(isinstance(value, dict) and set(value) == {"format", "components", "sha256"} and
          type(value["format"]) is int and value["format"] == 1 and
          isinstance(value["sha256"], dict), "MANIFEST_INVALID")
-    return hashlib.sha256(raw).hexdigest(), value
+    return hashlib.sha256(raw).hexdigest(), cast("BundleManifest", value)
 
 
-def _external_snapshot_locked(enrollment) -> tuple[str, dict, dict]:
+def _external_snapshot_locked(enrollment: remote.Enrollment) -> tuple[str, BundleManifest, EnrollmentState]:
     """Validate an enrollment whose caller already holds its target lock."""
     state = enrollment.load_state("target")
     need(isinstance(state, dict) and state.get("kind") == "target" and
          state.get("phase") == "active" and not state.get("removed") and
          not state.get("pending_writes") and isinstance(state.get("identity"), dict),
          "EXTERNAL_ENROLLMENT")
+    state = cast("EnrollmentState", state)
     request_id = remote.canonical_uuid(state["identity"].get("request_id"))
     state = enrollment.target_state(request_id, required=True)
     source_sha, source_manifest = enrollment.source("target")
@@ -489,7 +553,7 @@ def _external_snapshot_locked(enrollment) -> tuple[str, dict, dict]:
     config = json.loads(enrollment.files.read("/etc/sovagrid/agent.json", limit=32768),
                         object_pairs_hook=_unique_pairs)
     need(isinstance(config, dict) and type(state.get("local_port")) is int and
-         1024 <= state["local_port"] <= 65535, "EXTERNAL_IDENTITY")
+         1024 <= cast(int, state["local_port"]) <= 65535, "EXTERNAL_IDENTITY")
     need(config.get("server_id") == state["identity"]["server_id"] and
          config.get("hub_url") == f"https://localhost:{state.get('local_port')}" and
          config.get("token_file") == "/etc/sovagrid/agent.token" and
@@ -498,7 +562,7 @@ def _external_snapshot_locked(enrollment) -> tuple[str, dict, dict]:
     return source_sha, source_manifest, state
 
 
-def _external_snapshot() -> tuple[str, dict, dict]:
+def _external_snapshot() -> tuple[str, BundleManifest, EnrollmentState]:
     """Verify the installed helper, runtime, enrollment and active units."""
     enrollment = remote.Enrollment(executable=remote.TARGET_HELPER)
     with enrollment.locked("target", readonly=True):
@@ -521,7 +585,7 @@ def _idle_endpoint_present() -> bool:
             endpoint.st_nlink == 1)
 
 
-def status() -> dict:
+def status() -> ExternalReply:
     """Return verified local manifest IDs without a candidate or secret data."""
     need(os.geteuid() == 0, "ROOT")
     with _promotion_lock():
@@ -532,7 +596,7 @@ def status() -> dict:
         hub_only = (promoted.get("phase") == "activated" and
                     promoted.get("external_agent_preserved") is True and
                     promoted.get("baseline_sha256") == baseline)
-        result = {"protocol": 1, "hub_only": hub_only,
+        result: ExternalReply = {"protocol": 1, "hub_only": hub_only,
                   "current_hub_manifest_sha256": current,
                   "external_agent_manifest_sha256": None,
                   "idle_endpoint_present": False,
@@ -588,7 +652,7 @@ def _operation_unit_quiescent(request_id: str) -> None:
         raise Refused("OPERATION_WORKER_BUSY") from None
 
 
-def _only_uncertain_operation(request_id: str) -> dict:
+def _only_uncertain_operation(request_id: str) -> operation.OperationRequest:
     """A later ambiguous request would make the observed source ambiguous."""
     path = operation._record_dir(request_id)
     request = operation._request(path, request_id)
@@ -616,7 +680,7 @@ def _only_uncertain_operation(request_id: str) -> dict:
     return request
 
 
-def reconcile(request_id: str) -> dict:
+def reconcile(request_id: str) -> ExternalReply:
     """Resolve one uncertain request only from a healthy, fully settled host.
 
     This never retries apply or guesses from a journal. A pending journal,
@@ -678,7 +742,7 @@ def reconcile(request_id: str) -> dict:
             "external_agent_manifest_sha256": external_sha}
 
 
-def _changes(before: dict, after: dict) -> list[dict[str, str]]:
+def _changes(before: BundleManifest, after: BundleManifest) -> list[dict[str, str]]:
     old = remote.Enrollment.installed_projection(before)
     new = remote.Enrollment.installed_projection(after)
     need(len(old) <= MAX_CHANGES and len(new) <= MAX_CHANGES, "PROJECTION_TOO_LARGE")
@@ -696,8 +760,8 @@ def _changes(before: dict, after: dict) -> list[dict[str, str]]:
     return changes
 
 
-def _project_target_state(state: dict, before: dict, after: dict,
-                          after_sha256: str) -> dict:
+def _project_target_state(state: EnrollmentState, before: BundleManifest, after: BundleManifest,
+                          after_sha256: str) -> EnrollmentState:
     """Compute an enrollment update without changing credentials or the host.
 
     This is a planning primitive, not an apply operation. The eventual writer
@@ -754,7 +818,7 @@ def _project_target_state(state: dict, before: dict, after: dict,
     return result
 
 
-def _candidate_agent_files(root: Path, manifest: dict) -> dict[str, str]:
+def _candidate_agent_files(root: Path, manifest: BundleManifest) -> dict[str, str]:
     """Validate every would-be installed source file and Python syntax."""
     projection = remote.Enrollment.installed_projection(manifest)
     need(1 <= len(projection) <= MAX_CHANGES, "PROJECTION_TOO_LARGE")
@@ -783,7 +847,7 @@ def _candidate_agent_files(root: Path, manifest: dict) -> dict[str, str]:
 def _projected_candidate_tree(candidate_root: Path, new_tree: dict[str, str],
                               transaction: recovery.Recovery, *,
                               staging_parent: Path | None = None,
-                              owner: int = 0, group: int = 0):
+                              owner: int = 0, group: int = 0) -> Iterator[Path]:
     """Present exactly the Agent's installable files to Recovery.prepare.
 
     The signed bundle also contains tests and documentation, while Recovery's
@@ -893,7 +957,7 @@ def _installed_agent_tree(projection: dict[str, str], *, root: Path | None = Non
 
 def _review_digest(archive_sha256: str, current_sha256: str,
                    external_sha256: str, baseline_sha256: str,
-                   state: dict, changes: list[dict[str, str]]) -> str:
+                   state: EnrollmentState, changes: list[dict[str, str]]) -> str:
     """Bind one review to the exact source and enrollment transition."""
     payload = {"protocol": 1, "archive_sha256": archive_sha256,
                "current_hub_manifest_sha256": current_sha256,
@@ -980,9 +1044,9 @@ def _disable_recovery_unit() -> None:
         raise Refused("BOOT_RECOVERY_STILL_ENABLED") from None
 
 
-def _new_metadata(candidate_root: Path, manifest: dict, state: dict,
-                  old_manifest: dict, candidate_sha256: str,
-                  baseline: dict) -> tuple[dict[str, str], dict[str, str], dict[str, bytes]]:
+def _new_metadata(candidate_root: Path, manifest: BundleManifest, state: EnrollmentState,
+                  old_manifest: BundleManifest, candidate_sha256: str,
+                  baseline: ExternalSnapshot) -> tuple[dict[str, str], dict[str, str], dict[str, bytes]]:
     old_projection = remote.Enrollment.installed_projection(old_manifest)
     new_projection = remote.Enrollment.installed_projection(manifest)
     old_tree = {name.removeprefix(SOURCE_PREFIX): digest
@@ -1024,7 +1088,7 @@ def _writer_request_id() -> str | None:
     return value
 
 
-def _inspect_for_writer(request_id: str | None):
+def _inspect_for_writer(request_id: str | None) -> tuple[str, PromotionReply, dict[str, str], str]:
     if request_id is None:
         return update.inspect()
     try:
@@ -1036,7 +1100,7 @@ def _inspect_for_writer(request_id: str | None):
 
 
 def preflight(archive_sha256: str, current_manifest_sha256: str, *,
-              external_apply_request_id: str | None = None) -> dict:
+              external_apply_request_id: str | None = None) -> ExternalReply:
     """Validate the exact local source/state transition without writing it.
 
     The returned digest is only an exact review token. Apply rechecks all
@@ -1077,7 +1141,7 @@ def preflight(archive_sha256: str, current_manifest_sha256: str, *,
              "EXTERNAL_CHANGED")
     review_sha256 = _review_digest(archive_sha256, current, external_sha,
                                    baseline, state, earlier["source_paths_to_change"])
-    result = {**earlier, "candidate_agent_file_count": len(new),
+    result: ExternalReply = {**earlier, "candidate_agent_file_count": len(new),
               "archive_sha256": archive_sha256,
               "baseline_sha256": baseline,
               "enrollment_sha256": hashlib.sha256(remote.encode(state)).hexdigest(),
@@ -1095,7 +1159,7 @@ def preflight(archive_sha256: str, current_manifest_sha256: str, *,
     return result
 
 
-def recover_pending() -> dict:
+def recover_pending() -> ExternalReply:
     """Boot-safe rollback entry point, ordered before the original Agent unit.
 
     A live supervisor may grant one trial start while it holds the transaction
@@ -1135,7 +1199,7 @@ def _agent_stopped_for_recovery() -> bool:
     return _cgroup_empty(cgroup)
 
 
-def _cleanup_stale_trial_runtime(*, agent_stopped,
+def _cleanup_stale_trial_runtime(*, agent_stopped: Callable[[], bool],
                                  owner: int = 0, owner_group: int = 0,
                                  watch_group: int | None = None,
                                  watch_dir: Path = TRIAL_WATCH_DIR,
@@ -1255,7 +1319,7 @@ def _systemd_trial_guard_loaded() -> bool:
         return False
 
 
-def trial_start_guard() -> dict:
+def trial_start_guard() -> ExternalReply:
     """Run immediately before Agent ExecStart from the guarded drop-in.
 
     No transaction is a normal service start. The live one-use root gate
@@ -1284,7 +1348,7 @@ def trial_start_guard() -> dict:
         raise Refused("TRIAL_GATE_REQUIRED")
 
 
-def _compatibility_pairs(pairs):
+def _compatibility_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         need(key not in value, "ORIGINAL_HUB_COMPATIBILITY_INVALID")
@@ -1292,7 +1356,7 @@ def _compatibility_pairs(pairs):
     return value
 
 
-def _original_hub_compatibility(state: dict, expected_manifest_sha256: str) -> None:
+def _original_hub_compatibility(state: EnrollmentState, expected_manifest_sha256: str) -> None:
     """Prove the original Hub serves the same bundle over the enrolled tunnel.
 
     This is evidence for the preview only. It does not authorize an Agent update.
@@ -1300,7 +1364,7 @@ def _original_hub_compatibility(state: dict, expected_manifest_sha256: str) -> N
     """
     need(isinstance(state, dict) and isinstance(state.get("identity"), dict) and
          isinstance(state.get("transport"), dict) and type(state.get("local_port")) is int and
-         1024 <= state["local_port"] <= 65535 and
+         1024 <= cast(int, state["local_port"]) <= 65535 and
          isinstance(expected_manifest_sha256, str) and SHA.fullmatch(expected_manifest_sha256),
          "ORIGINAL_HUB_COMPATIBILITY_INVALID")
     try:
@@ -1310,7 +1374,7 @@ def _original_hub_compatibility(state: dict, expected_manifest_sha256: str) -> N
         ca = files.read("/etc/sovagrid/hub-ca.pem", limit=16384)
         need(re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", token) is not None and
              hashlib.sha256(token.rstrip(b"\n")).hexdigest() == state.get("agent_token_sha256") and
-             ca.decode("ascii") == state["transport"].get("hub_ca_pem"),
+             ca.decode("ascii") == cast("Transport", state["transport"]).get("hub_ca_pem"),
              "ORIGINAL_HUB_CREDENTIALS_CHANGED")
         context = ssl.create_default_context(cadata=ca.decode("ascii"))
         need(context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname,
@@ -1334,7 +1398,7 @@ def _original_hub_compatibility(state: dict, expected_manifest_sha256: str) -> N
     try:
         connection.connect()
         need(connection.sock is not None, "ORIGINAL_HUB_COMPATIBILITY_UNAVAILABLE")
-        sock = connection.sock
+        sock = cast(socket.socket, connection.sock)
         sock.settimeout(remaining())
         connection.request("GET", f"/api/v1/servers/{server_id}/agent-compatibility",
                            headers={"Authorization": "Bearer " + token.decode("ascii").strip(),
@@ -1381,7 +1445,7 @@ def _original_hub_compatibility(state: dict, expected_manifest_sha256: str) -> N
         connection.close()
 
 
-def _lease_pairs(pairs):
+def _lease_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         need(key not in value, "ORIGINAL_HUB_LEASE_INVALID")
@@ -1389,7 +1453,7 @@ def _lease_pairs(pairs):
     return value
 
 
-def _original_hub_lease_request(state: dict, action: str, payload: dict) -> dict:
+def _original_hub_lease_request(state: EnrollmentState, action: str, payload: dict[str, object]) -> dict[str, object]:
     """Use the enrolled original-Hub tunnel, with no redirect or proxy.
 
     The Agent token and CA are rechecked against enrollment on every request.
@@ -1410,7 +1474,7 @@ def _original_hub_lease_request(state: dict, action: str, payload: dict) -> dict
         need(re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", token) is not None and
              hashlib.sha256(token.rstrip(b"\n")).hexdigest() ==
              state.get("agent_token_sha256") and
-             ca.decode("ascii") == state["transport"].get("hub_ca_pem"),
+             ca.decode("ascii") == cast("Transport", state["transport"]).get("hub_ca_pem"),
              "ORIGINAL_HUB_CREDENTIALS_CHANGED")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_verify_locations(cadata=ca.decode("ascii"))
@@ -1437,7 +1501,7 @@ def _original_hub_lease_request(state: dict, action: str, payload: dict) -> dict
     try:
         connection.connect()
         need(connection.sock is not None, "ORIGINAL_HUB_LEASE_UNAVAILABLE")
-        sock = connection.sock
+        sock = cast(socket.socket, connection.sock)
         sock.settimeout(remaining())
         connection.request(
             "POST", f"/api/v1/servers/{server_id}/agent-maintenance/{paths[action]}",
@@ -1466,7 +1530,7 @@ def _original_hub_lease_request(state: dict, action: str, payload: dict) -> dict
              "ORIGINAL_HUB_LEASE_INVALID")
         value = json.loads(raw, object_pairs_hook=_lease_pairs)
         need(isinstance(value, dict), "ORIGINAL_HUB_LEASE_INVALID")
-        return value
+        return cast("dict[str, object]", value)
     except Refused:
         raise
     except (OSError, ssl.SSLError, http.client.HTTPException,
@@ -1476,8 +1540,9 @@ def _original_hub_lease_request(state: dict, action: str, payload: dict) -> dict
         connection.close()
 
 
-def _lease_reply(value: dict, *, acquired: bool, epoch: str | None = None,
-                 max_until: int | None = None, expires_at: int | None = None) -> dict:
+def _lease_reply(value: object, *, acquired: bool, epoch: str | None = None,
+                 max_until: int | None = None, expires_at: int | None = None) -> LeaseReply:
+    value = cast("LeaseReply", value)
     fields = {"protocol", "scope", "hub_epoch", "expires_at", "max_until",
               "agent_idle_proven"}
     need(isinstance(value, dict) and set(value) ==
@@ -1498,7 +1563,7 @@ def _lease_reply(value: dict, *, acquired: bool, epoch: str | None = None,
              "ORIGINAL_HUB_LEASE_INVALID")
     else:
         need(value["hub_epoch"] == epoch and value["max_until"] == max_until and
-             value["expires_at"] >= expires_at,
+             value["expires_at"] >= cast(int, expires_at),
              "ORIGINAL_HUB_LEASE_CHANGED")
     return value
 
@@ -1511,8 +1576,8 @@ class OriginalHubLease:
     the Agent watchdog checks the background renewal state without blocking.
     """
 
-    def __init__(self, state: dict, bundle_manifest_sha256: str, *,
-                 request=None, clock=time.monotonic, renew_interval: float = 5.0):
+    def __init__(self, state: EnrollmentState, bundle_manifest_sha256: str, *,
+                 request: Callable[[str, dict[str, object]], dict[str, object]] | None=None, clock: Callable[[], float]=time.monotonic, renew_interval: float = 5.0) -> None:
         need(isinstance(state, dict) and callable(clock) and
              (request is None or callable(request)) and
              type(renew_interval) in (int, float) and
@@ -1573,7 +1638,7 @@ class OriginalHubLease:
             need(not self._failed and not self._closed.is_set() and
                  self._token is not None and self._deadline is not None,
                  "ORIGINAL_HUB_LEASE_LOST")
-            if self.clock() >= self._deadline:
+            if self.clock() >= cast(float, self._deadline):
                 self._failed = True
                 raise Refused("ORIGINAL_HUB_LEASE_EXPIRED")
             try:
@@ -1633,11 +1698,11 @@ class OriginalHubLease:
     def __enter__(self) -> "OriginalHubLease":
         return self.acquire()
 
-    def __exit__(self, _type, _value, _traceback) -> None:
+    def __exit__(self, _type: type[BaseException] | None, _value: BaseException | None, _traceback: TracebackType | None) -> None:
         self.close()
 
 
-def _external_unit_properties(*, run=subprocess.run,
+def _external_unit_properties(*, run: Callable[..., subprocess.CompletedProcess[bytes]]=subprocess.run,
                               allow_reload: bool = False) -> dict[str, str]:
     """Read the one systemd unit without parsing human-facing status output."""
     fields = ("Id", "ActiveState", "SubState", "MainPID", "ControlGroup",
@@ -1708,7 +1773,7 @@ def _proc_start_ticks(pid: int, *, root: Path = Path("/")) -> int | None:
 
 
 def _cgroup_empty(cgroup: str, *, root: Path = Path("/"), owner: int = 0,
-                  pattern=EXTERNAL_AGENT_CGROUP) -> bool:
+                  pattern: re.Pattern[str]=EXTERNAL_AGENT_CGROUP) -> bool:
     """Inspect the exact cgroup-v2 unit subtree, including delegated children."""
     need(isinstance(cgroup, str) and pattern.fullmatch(cgroup)
          is not None, "EXTERNAL_CGROUP_INVALID")
@@ -1764,8 +1829,8 @@ class ExternalAgentStopProof:
     not stop, mask, or start a service on its own.
     """
 
-    def __init__(self, *, run=subprocess.run, root: Path = Path("/"),
-                 owner: int = 0):
+    def __init__(self, *, run: Callable[..., subprocess.CompletedProcess[bytes]]=subprocess.run, root: Path = Path("/"),
+                 owner: int = 0) -> None:
         self.run, self.root, self.owner = run, Path(root), owner
         properties = _external_unit_properties(run=self.run)
         need(properties["ActiveState"] == "active" and
@@ -1846,7 +1911,7 @@ def _agent_idle_line(connection: socket.socket, *, deadline: float,
     raise Refused("AGENT_IDLE_PROTOCOL")
 
 
-def _agent_idle_pairs(pairs):
+def _agent_idle_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         need(key not in value, "AGENT_IDLE_PROTOCOL")
@@ -1872,7 +1937,7 @@ def _agent_idle_ack(raw: bytes, pid: int) -> str:
          re.fullmatch(r"[0-9a-f]{32}", value["epoch"]) is not None and
          all(type(value[key]) is int and value[key] == 0 for key in AGENT_IDLE_FIELDS),
          "AGENT_IDLE_PROTOCOL")
-    return value["epoch"]
+    return cast(str, value["epoch"])
 
 
 class AgentIdleProof:
@@ -1885,7 +1950,7 @@ class AgentIdleProof:
     """
 
     def __init__(self, stop_proof: ExternalAgentStopProof, *,
-                 socket_path: Path = AGENT_IDLE_SOCKET):
+                 socket_path: Path = AGENT_IDLE_SOCKET) -> None:
         need(isinstance(stop_proof, ExternalAgentStopProof), "AGENT_IDLE_REQUEST")
         self.stop_proof = stop_proof
         self.socket_path = Path(socket_path)
@@ -1944,13 +2009,13 @@ class AgentIdleProof:
              "AGENT_IDLE_NOT_HELD")
         with self._io_lock:
             try:
-                self.connection.settimeout(5)
-                self.connection.sendall(b"PING 1\n")
+                cast(socket.socket, self.connection).settimeout(5)
+                cast(socket.socket, self.connection).sendall(b"PING 1\n")
             except OSError:
                 raise Refused("AGENT_IDLE_CLOSED") from None
-            response = _agent_idle_line(self.connection,
+            response = _agent_idle_line(cast(socket.socket, self.connection),
                                         deadline=time.monotonic() + 5, limit=64)
-            need(response == b"PONG 1 " + self.epoch.encode("ascii") + b"\n",
+            need(response == b"PONG 1 " + cast(str, self.epoch).encode("ascii") + b"\n",
                  "AGENT_IDLE_PROTOCOL")
         with self._state_lock:
             self.last_pong = time.monotonic()
@@ -2036,7 +2101,7 @@ class AgentIdleProof:
              time.monotonic() - self.started < AGENT_IDLE_MAX_HOLD,
              "AGENT_IDLE_LOST")
         need(self._identity() == (self.stop_proof.pid, self.uid, self.gid) and
-             self._endpoint(self.uid, self.gid) == self.endpoint_identity,
+             self._endpoint(cast(int, self.uid), cast(int, self.gid)) == self.endpoint_identity,
              "AGENT_IDLE_LOST")
 
     def begin_stop(self) -> None:
@@ -2094,12 +2159,12 @@ class AgentIdleProof:
     def __enter__(self) -> "AgentIdleProof":
         return self.acquire()
 
-    def __exit__(self, _type, _value, _traceback) -> None:
+    def __exit__(self, _type: type[BaseException] | None, _value: BaseException | None, _traceback: TracebackType | None) -> None:
         self.close()
 
 
 def preview(archive_sha256: str, current_manifest_sha256: str, *,
-            external_apply_request_id: str | None = None) -> dict:
+            external_apply_request_id: str | None = None) -> ExternalReply:
     need(os.geteuid() == 0, "ROOT")
     need(isinstance(archive_sha256, str) and SHA.fullmatch(archive_sha256) is not None and
          isinstance(current_manifest_sha256, str) and SHA.fullmatch(current_manifest_sha256) is not None,
@@ -2127,7 +2192,7 @@ def preview(archive_sha256: str, current_manifest_sha256: str, *,
              update._hash_file(promotion.BASELINE) == baseline, "EXTERNAL_CHANGED")
         _original_hub_compatibility(state, candidate_sha)
         capable = _normal_activation_ready(candidate_manifest)
-        result = {"protocol": 1, "current_hub_manifest_sha256": current,
+        result: ExternalReply = {"protocol": 1, "current_hub_manifest_sha256": current,
                   "candidate_manifest_sha256": candidate_sha,
                   "external_agent_manifest_sha256": external_sha,
                   "external_agent_preserved": True, "tunnel_active": True,
@@ -2181,7 +2246,7 @@ def _agent_fully_stopped(cgroup: str) -> bool:
 
 def _trial_peer(pid: int, uid: int, gid: int, *, expected_uid: int,
                 expected_gid: int, old: ExternalAgentStopProof,
-                identity: dict, full: bool = False) -> bool:
+                identity: TrialIdentity, full: bool = False) -> bool:
     if uid != expected_uid or gid != expected_gid:
         return False
     if identity and not full:
@@ -2202,14 +2267,14 @@ def _trial_peer(pid: int, uid: int, gid: int, *, expected_uid: int,
                                           "EXTERNAL_CGROUP_UNAVAILABLE") != \
             f"0::{old.cgroup}\n".encode("ascii"):
         return False
-    observed = {"pid": pid, "ticks": ticks, "invocation": props["InvocationID"]}
+    observed: TrialIdentity = {"pid": pid, "ticks": ticks, "invocation": props["InvocationID"]}
     if identity:
         return identity == observed
     identity.update(observed)
     return True
 
 
-def _trial_journal_current(transaction, trial_sha256: str,
+def _trial_journal_current(transaction: recovery.Recovery, trial_sha256: str,
                            committed_sha256: str) -> str | None:
     journal = transaction._load_journal()
     if journal is None:
@@ -2224,7 +2289,7 @@ def _trial_journal_current(transaction, trial_sha256: str,
     return None
 
 
-def _committed_journal_current(transaction, trial_sha256: str,
+def _committed_journal_current(transaction: recovery.Recovery, trial_sha256: str,
                                committed_sha256: str) -> bool:
     journal = transaction._load_journal()
     return (journal is not None and journal["phase"] == "committed" and
@@ -2232,7 +2297,7 @@ def _committed_journal_current(transaction, trial_sha256: str,
                                    committed_sha256) == trial_sha256)
 
 
-def _repair_interrupted(transaction, cgroup: str, *, idle: AgentIdleProof,
+def _repair_interrupted(transaction: recovery.Recovery, cgroup: str, *, idle: AgentIdleProof,
                         lease: OriginalHubLease) -> str | None:
     """Finish a committed update or restore the old Agent before restart."""
     journal = transaction._load_journal()
@@ -2257,7 +2322,7 @@ def _repair_interrupted(transaction, cgroup: str, *, idle: AgentIdleProof,
     return result
 
 
-def _normal_activation_ready(manifest: dict) -> bool:
+def _normal_activation_ready(manifest: BundleManifest) -> bool:
     """Require the candidate's normal-dispatch and trial protocol files.
 
     These manifest entries are a static capability check, not live proof.
@@ -2271,7 +2336,7 @@ def _normal_activation_ready(manifest: dict) -> bool:
 
 
 def apply(archive_sha256: str, current_manifest_sha256: str,
-          external_manifest_sha256: str, review_sha256: str) -> dict:
+          external_manifest_sha256: str, review_sha256: str) -> ExternalReply:
     """Apply one explicitly reviewed external-Agent transition.
 
     The Agent remains separate from the local Hub. Every mutable step is
@@ -2330,7 +2395,7 @@ def apply(archive_sha256: str, current_manifest_sha256: str,
         _recovery_unit_ready(require_enabled=False)
         old_tree, new_tree, new_meta = _new_metadata(candidate_root, after,
                                                        state, before, candidate_sha,
-                                                       baseline)
+                                                       cast("ExternalSnapshot", baseline))
         stop_proof = ExternalAgentStopProof()
         with OriginalHubLease(state, candidate_sha) as lease:
             with AgentIdleProof(stop_proof) as idle:
@@ -2365,6 +2430,7 @@ def apply(archive_sha256: str, current_manifest_sha256: str,
                     switched = transaction._load_journal()
                     need(switched is not None and switched["phase"] == "switched",
                          "JOURNAL_INVALID")
+                    switched = cast("recovery.RecoveryJournal", switched)
                     trial_sha = hashlib.sha256(remote.encode({**switched,
                                                                "phase": "trial"}) + b"\n").hexdigest()
                     committed_sha = hashlib.sha256(remote.encode({**switched,
@@ -2372,7 +2438,7 @@ def apply(archive_sha256: str, current_manifest_sha256: str,
                     uid, gid = pwd.getpwnam("sovagrid").pw_uid, grp.getgrnam("sovagrid").gr_gid
                     _runtime_directory(Path(recovery.TRIAL_GATE_DIR), group=0, mode=0o700)
                     _runtime_directory(TRIAL_WATCH_DIR, group=gid, mode=0o710)
-                    identity: dict = {}
+                    identity: TrialIdentity = {}
                     gate = recovery.TrialGateServer(
                         trial_sha, lease_active=lease.valid,
                         agent_idle_proven=old_idle).start()
@@ -2411,7 +2477,7 @@ def apply(archive_sha256: str, current_manifest_sha256: str,
                         time.sleep(0.2)
 
                     def trial_healthy() -> bool:
-                        return (supervisor_active() and watch.normal_ready.is_set() and
+                        healthy = (supervisor_active() and watch.normal_ready.is_set() and
                                 watch.active is not None and
                                 watch.ping_count >= 3 and watch.last_ping is not None and
                                 time.monotonic() - watch.last_ping < 3 and
@@ -2419,8 +2485,10 @@ def apply(archive_sha256: str, current_manifest_sha256: str,
                                 _trial_peer(identity["pid"], uid, gid,
                                             expected_uid=uid, expected_gid=gid,
                                             old=stop_proof, identity=identity,
-                                            full=True) and
-                                _original_hub_compatibility(state, candidate_sha) is None)
+                                            full=True))
+                        if healthy:
+                            _original_hub_compatibility(state, candidate_sha)
+                        return healthy
 
                     watch.request_promotion()
                     need(watch.normal_ready.wait(120) and trial_healthy(),

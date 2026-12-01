@@ -30,7 +30,55 @@ import struct
 import sys
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Literal, cast, overload
+
+if TYPE_CHECKING:
+    from typing import Protocol, TypedDict
+    from collections.abc import Mapping
+    from deploy.remote_agent_types import BundleManifest, EnrollmentState, NativeFunction
+    from deploy.promotion_types import ExternalSnapshot, FileStamp
+
+    class RecoveryFiles(Protocol):
+        owner: int
+        def path(self, absolute: str) -> Path: ...
+        @overload
+        def inspect(self, absolute: str, *, directory: bool = False, private: bool = False, missing: Literal[False] = False) -> os.stat_result: ...
+        @overload
+        def inspect(self, absolute: str, *, directory: bool = False, private: bool = False, missing: bool) -> os.stat_result | None: ...
+        def read(self, absolute: str, *, limit: int) -> bytes: ...
+        def mkdir(self, absolute: str, mode: int = 0o700) -> None: ...
+        def write(self, absolute: str, data: bytes, *, mode: int = 0o600, gid: int | None = None) -> None: ...
+
+    ReadResult = tuple[bytes, FileStamp]
+    FileGuards = dict[str, FileStamp | None]
+
+    class MetaChange(TypedDict):
+        old: str
+        new: str
+        mode: int
+        uid: int
+        gid: int
+
+    class RecoveryJournal(TypedDict):
+        protocol: int
+        phase: str
+        old_tree: dict[str, str]
+        new_tree: dict[str, str]
+        meta: dict[str, MetaChange]
+        guards: FileGuards
+
+    class RecoveryMarker(TypedDict):
+        protocol: int
+        old_tree: dict[str, str]
+        old_meta: dict[str, str]
+        guards: FileGuards
+
+    class CommittedMarker(TypedDict):
+        protocol: int
+        new_tree: dict[str, str]
+        new_meta: dict[str, str]
+        guards: FileGuards
+
 
 
 ROOT = "/var/lib/sovagrid-external-agent-update"
@@ -89,7 +137,7 @@ class RecoveryError(Exception):
     pass
 
 
-def need(ok: bool, code: str) -> None:
+def need(ok: object, code: str) -> None:
     if not ok:
         raise RecoveryError(code)
 
@@ -161,7 +209,7 @@ def probe_trial_gate(op: str, journal_sha256: str, *,
              value["nonce"] == nonce and type(value["pid"]) is int and
              value["pid"] == pid and type(value["allowed"]) is bool,
              "TRIAL_GATE_RESPONSE")
-        return value["allowed"]
+        return cast(bool, value["allowed"])
     except (OSError, ValueError, UnicodeError, TypeError, RecoveryError):
         return False
 
@@ -177,7 +225,7 @@ class TrialGateServer:
 
     def __init__(self, journal_sha256: str, *, lease_active: Callable[[], bool],
                  agent_idle_proven: Callable[[], bool],
-                 path: str = TRIAL_GATE_SOCKET, owner: int = 0, group: int = 0):
+                 path: str = TRIAL_GATE_SOCKET, owner: int = 0, group: int = 0) -> None:
         need(isinstance(journal_sha256, str) and SHA.fullmatch(journal_sha256) is not None,
              "TRIAL_GATE_REQUEST")
         self.journal_sha256 = journal_sha256
@@ -293,7 +341,7 @@ class TrialGateServer:
             self.path.unlink()
 
 
-def _unique(pairs):
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         need(key not in result, "JOURNAL_INVALID")
@@ -332,14 +380,14 @@ def _exchange_directories(left: Path, right: Path) -> None:
     need(left.stat().st_dev == right.stat().st_dev, "FILESYSTEM")
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith("linux"):
-        operation = getattr(libc, "renameat2", None)
+        operation = cast("NativeFunction", getattr(libc, "renameat2", None))
         need(operation is not None, "ATOMIC_SWAP_UNAVAILABLE")
         operation.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
                               ctypes.c_char_p, ctypes.c_uint]
         operation.restype = ctypes.c_int
         result = operation(-100, os.fsencode(left), -100, os.fsencode(right), 2)
     elif sys.platform == "darwin":
-        operation = getattr(libc, "renamex_np", None)
+        operation = cast("NativeFunction", getattr(libc, "renamex_np", None))
         need(operation is not None, "ATOMIC_SWAP_UNAVAILABLE")
         operation.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
         operation.restype = ctypes.c_int
@@ -361,7 +409,7 @@ class Recovery:
     call must use Files() with owner/group 0 and hold the external locks.
     """
 
-    def __init__(self, files, *, owner: int = 0, group: int = 0):
+    def __init__(self, files: RecoveryFiles, *, owner: int = 0, group: int = 0) -> None:
         self.files = files
         self.owner = owner
         self.group = group
@@ -370,8 +418,14 @@ class Recovery:
     def path(self, name: str) -> Path:
         return self.files.path(name)
 
+    @overload
     def _read(self, name: str, limit: int, *, mode: int | None = None,
-              missing: bool = False) -> tuple[bytes, dict] | None:
+              missing: Literal[False] = False) -> ReadResult: ...
+    @overload
+    def _read(self, name: str, limit: int, *, mode: int | None = None,
+              missing: bool) -> ReadResult | None: ...
+    def _read(self, name: str, limit: int, *, mode: int | None = None,
+              missing: bool = False) -> ReadResult | None:
         info = self.files.inspect(name, missing=missing)
         if info is None:
             return None
@@ -420,7 +474,8 @@ class Recovery:
         need(files_seen == set(expected) and dirs_seen == wanted_dirs,
              "TREE_CHANGED")
 
-    def _projection(self, value: dict) -> dict[str, str]:
+    def _projection(self, value: object) -> dict[str, str]:
+        value = cast("dict[str, str]", value)
         need(isinstance(value, dict) and 1 <= len(value) <= MAX_TREE_FILES,
              "JOURNAL_INVALID")
         legal = {"LICENSE", "NOTICE", "ATTRIBUTION.md", "README.md",
@@ -437,7 +492,7 @@ class Recovery:
                  "JOURNAL_INVALID")
         return value
 
-    def _guard_specs(self, recorded: dict | None = None, *, code: str = "GUARD_CHANGED") -> tuple:
+    def _guard_specs(self, recorded: FileGuards | None = None, *, code: str = "GUARD_CHANGED") -> tuple[tuple[str, int, bool], ...]:
         """Include independently managed tunnel units from the private baseline.
 
         Recorded guards remain authoritative during recovery, even if the
@@ -474,15 +529,15 @@ class Recovery:
     def _guard_mode(name: str) -> int:
         return GUARD_MODES.get(name, 0o644)
 
-    def _guards(self, recorded: dict | None = None) -> dict:
-        result = {}
+    def _guards(self, recorded: FileGuards | None = None) -> FileGuards:
+        result: FileGuards = {}
         for name, limit, required in self._guard_specs(recorded):
             item = self._read(name, limit, mode=self._guard_mode(name), missing=not required)
             need(item is not None or not required, "GUARD_CHANGED")
             result[name] = None if item is None else item[1]
         return result
 
-    def _validate_guards(self, expected: dict) -> None:
+    def _validate_guards(self, expected: FileGuards) -> None:
         current = self._guards(expected)
         need({name: item for name, item in current.items() if name != TRIAL_DROPIN} ==
              {name: item for name, item in expected.items() if name != TRIAL_DROPIN},
@@ -500,7 +555,7 @@ class Recovery:
              item[1]["gid"] == self.group,
              "TRIAL_START_GUARD_REQUIRED")
 
-    def _install_trial_dropin(self, journal: dict) -> None:
+    def _install_trial_dropin(self, journal: RecoveryJournal) -> None:
         """Publish the temporary guard only after its rollback journal exists."""
         need(journal["guards"][TRIAL_DROPIN] is None and
              self._load_journal() == journal, "TRIAL_DROPIN_UNMANAGED")
@@ -515,7 +570,7 @@ class Recovery:
         self.files.write(TRIAL_DROPIN, contents, mode=0o644, gid=self.group)
         self._require_trial_dropin()
 
-    def _remove_trial_dropin(self, guards: dict) -> None:
+    def _remove_trial_dropin(self, guards: FileGuards) -> None:
         """Drop only a pinned legacy or exact current trial file, idempotently."""
         self._validate_guards(guards)
         if self._read(TRIAL_DROPIN, 65536, mode=0o644, missing=True) is None:
@@ -528,6 +583,7 @@ class Recovery:
         journal = self._load_journal()
         need(journal is not None and journal["phase"] == "trial",
              "TRIAL_GATE_REQUEST")
+        journal = cast("RecoveryJournal", journal)
         self._validate_guards(journal["guards"])
         self._require_trial_dropin()
         self._check_meta(journal)
@@ -535,7 +591,8 @@ class Recovery:
         self._current_matches_committed(self._committed_marker(journal))
         return self.trial_journal_sha256()
 
-    def _validate_journal(self, value: dict) -> dict:
+    def _validate_journal(self, value: object) -> RecoveryJournal:
+        value = cast("RecoveryJournal", value)
         need(isinstance(value, dict) and set(value) ==
              {"protocol", "phase", "old_tree", "new_tree", "meta", "guards"} and
              type(value["protocol"]) is int and value["protocol"] == 2 and
@@ -559,18 +616,18 @@ class Recovery:
                  type(item["gid"]) is int and item["gid"] == self.group,
                  "JOURNAL_INVALID")
         for name, _limit, required in guard_specs:
-            item = value["guards"][name]
-            need((item is None and not required) or
-                 (isinstance(item, dict) and set(item) ==
+            guard_item = value["guards"][name]
+            need((guard_item is None and not required) or
+                 (isinstance(guard_item, dict) and set(guard_item) ==
                   {"sha256", "mode", "uid", "gid"} and
-                  isinstance(item["sha256"], str) and SHA.fullmatch(item["sha256"]) and
-                  type(item["mode"]) is int and item["mode"] == self._guard_mode(name) and
-                  type(item["uid"]) is int and item["uid"] == self.owner and
-                  type(item["gid"]) is int and item["gid"] >= 0),
+                  isinstance(guard_item["sha256"], str) and SHA.fullmatch(guard_item["sha256"]) and
+                  type(guard_item["mode"]) is int and guard_item["mode"] == self._guard_mode(name) and
+                  type(guard_item["uid"]) is int and guard_item["uid"] == self.owner and
+                  type(guard_item["gid"]) is int and guard_item["gid"] >= 0),
                  "JOURNAL_INVALID")
         return value
 
-    def _load_journal(self) -> dict | None:
+    def _load_journal(self) -> RecoveryJournal | None:
         item = self._read(JOURNAL, MAX_JOURNAL, mode=0o600, missing=True)
         if item is None:
             return None
@@ -590,20 +647,21 @@ class Recovery:
              "TRIAL_GATE_REQUEST")
         return _sha(item[0])
 
-    def _write_journal(self, journal: dict) -> None:
+    def _write_journal(self, journal: RecoveryJournal) -> None:
         self._validate_journal(journal)
         raw = (json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n").encode()
         need(len(raw) <= MAX_JOURNAL, "JOURNAL_INVALID")
         self.files.write(JOURNAL, raw, mode=0o600, gid=self.group)
         _fsync_directory(self.path(TXN))
 
-    def _set_phase(self, journal: dict, phase: str) -> dict:
+    def _set_phase(self, journal: RecoveryJournal, phase: str) -> RecoveryJournal:
         need(phase in PHASES, "JOURNAL_INVALID")
-        updated = {**journal, "phase": phase}
+        updated: RecoveryJournal = {**journal, "phase": phase}
         self._write_journal(updated)
         return updated
 
-    def _validate_marker(self, value: dict) -> dict:
+    def _validate_marker(self, value: object) -> RecoveryMarker:
+        value = cast("RecoveryMarker", value)
         need(isinstance(value, dict) and set(value) ==
              {"protocol", "old_tree", "old_meta", "guards"} and
              type(value["protocol"]) is int and value["protocol"] == 1 and
@@ -627,7 +685,7 @@ class Recovery:
                  "MARKER_INVALID")
         return value
 
-    def _load_marker(self, name: str) -> dict | None:
+    def _load_marker(self, name: str) -> RecoveryMarker | None:
         item = self._read(name, MAX_JOURNAL, mode=0o600, missing=True)
         if item is None:
             return None
@@ -638,20 +696,21 @@ class Recovery:
             raise RecoveryError("MARKER_INVALID") from None
         return self._validate_marker(value)
 
-    def _write_marker(self, name: str, marker: dict) -> None:
+    def _write_marker(self, name: str, marker: RecoveryMarker) -> None:
         self._validate_marker(marker)
         raw = (json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n").encode()
         need(len(raw) <= MAX_JOURNAL, "MARKER_INVALID")
         self.files.write(name, raw, mode=0o600, gid=self.group)
         _fsync_directory(self.path(TXN))
 
-    def _committed_marker(self, journal: dict) -> dict:
+    def _committed_marker(self, journal: RecoveryJournal) -> CommittedMarker:
         return {"protocol": 2, "new_tree": journal["new_tree"],
                 "new_meta": {name: journal["meta"][name]["new"]
                              for name, _mode, _limit in META},
                 "guards": journal["guards"]}
 
-    def _validate_committed_marker(self, marker: dict) -> dict:
+    def _validate_committed_marker(self, marker: object) -> CommittedMarker:
+        marker = cast("CommittedMarker", marker)
         need(isinstance(marker, dict) and set(marker) ==
              {"protocol", "new_tree", "new_meta", "guards"} and
              type(marker["protocol"]) is int and marker["protocol"] == 2 and
@@ -675,7 +734,7 @@ class Recovery:
                  "COMMIT_MARKER_INVALID")
         return marker
 
-    def _load_committed_marker(self) -> dict | None:
+    def _load_committed_marker(self) -> CommittedMarker | None:
         if self.files.inspect(ROOT, directory=True, private=True, missing=True) is None:
             return None
         item = self._read(COMMITTED, MAX_JOURNAL, mode=0o600, missing=True)
@@ -688,14 +747,14 @@ class Recovery:
             raise RecoveryError("COMMIT_MARKER_INVALID") from None
         return self._validate_committed_marker(value)
 
-    def _write_committed_marker(self, marker: dict) -> None:
+    def _write_committed_marker(self, marker: CommittedMarker) -> None:
         self._validate_committed_marker(marker)
         raw = (json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n").encode()
         need(len(raw) <= MAX_JOURNAL, "COMMIT_MARKER_INVALID")
         self.files.write(COMMITTED, raw, mode=0o600, gid=self.group)
         _fsync_directory(self.path(ROOT))
 
-    def _current_matches_committed(self, marker: dict) -> None:
+    def _current_matches_committed(self, marker: CommittedMarker) -> None:
         self._tree(AGENT, marker["new_tree"])
         for name, mode, limit in META:
             current = self._read(name, limit, mode=mode)
@@ -719,7 +778,7 @@ class Recovery:
         _fsync_directory(self.path(ROOT))
         return True
 
-    def _current_matches_marker(self, marker: dict) -> None:
+    def _current_matches_marker(self, marker: RecoveryMarker) -> None:
         self._tree(AGENT, marker["old_tree"])
         for name, mode, limit in META:
             current = self._read(name, limit, mode=mode)
@@ -777,31 +836,31 @@ class Recovery:
         _fsync_directory(self.path(destination).parent)
 
     @staticmethod
-    def _json(data: bytes) -> dict:
+    def _json(data: bytes) -> dict[str, object]:
         try:
             value = json.loads(data, object_pairs_hook=_unique)
         except (ValueError, UnicodeError, TypeError):
             raise RecoveryError("META_INVALID") from None
         need(isinstance(value, dict), "META_INVALID")
-        return value
+        return cast("dict[str, object]", value)
 
     def _metadata_consistent(self, old_payloads: dict[str, bytes],
                              new_payloads: dict[str, bytes],
                              old_tree: dict[str, str], new_tree: dict[str, str]) -> None:
         """Ensure the proposed metadata only adopts Agent source, never keys."""
-        old_manifest = self._json(old_payloads[META[2][0]])
-        new_manifest = self._json(new_payloads[META[2][0]])
-        old_state = self._json(old_payloads[META[3][0]])
-        new_state = self._json(new_payloads[META[3][0]])
-        old_baseline = self._json(old_payloads[META[4][0]])
-        new_baseline = self._json(new_payloads[META[4][0]])
+        old_manifest = cast("BundleManifest", self._json(old_payloads[META[2][0]]))
+        new_manifest = cast("BundleManifest", self._json(new_payloads[META[2][0]]))
+        old_state = cast("EnrollmentState", self._json(old_payloads[META[3][0]]))
+        new_state = cast("EnrollmentState", self._json(new_payloads[META[3][0]]))
+        old_baseline = cast("ExternalSnapshot", self._json(old_payloads[META[4][0]]))
+        new_baseline = cast("ExternalSnapshot", self._json(new_payloads[META[4][0]]))
         helper_name = "sovagrid-blueprint/deploy/remote_agent.py"
         unit_name = "sovagrid-agent/deploy/sovagrid-agent.service"
         source_root = "/opt/sovagrid-agent/"
         helper_path, unit_path, manifest_path, state_path, _baseline_path = (
             entry[0] for entry in META)
 
-        def source_projection(manifest, tree, payloads):
+        def source_projection(manifest: BundleManifest, tree: dict[str, str], payloads: dict[str, bytes]) -> dict[str, str]:
             hashes = manifest.get("sha256")
             need(isinstance(hashes, dict) and
                  hashes.get(helper_name) == _sha(payloads[helper_path]) and
@@ -845,7 +904,7 @@ class Recovery:
         added_files = set(new_projection) - set(old_projection)
         added_dirs = {AGENT + "/" + name for name in new_dirs - old_dirs}
         need(set(old_state) == set(new_state) and
-             all(old_state[key] == new_state[key]
+             all(cast("Mapping[str, object]", old_state)[key] == cast("Mapping[str, object]", new_state)[key]
                  for key in old_state if key not in changed_state) and
              all(old_state.get(key) == new_state.get(key) for key in immutable_state) and
              isinstance(old_file_metadata, dict) and
@@ -879,7 +938,7 @@ class Recovery:
                  "META_INVALID")
         changed_baseline = {unit_path, manifest_path, state_path}
         need(set(old_baseline) == set(new_baseline) and
-             all(old_baseline[key] == new_baseline[key]
+             all(cast("Mapping[str, object]", old_baseline)[key] == cast("Mapping[str, object]", new_baseline)[key]
                  for key in old_baseline if key != "files") and
              set(old_baseline["files"]) == set(new_baseline["files"]) and
              all(old_baseline["files"][key] == new_baseline["files"][key]
@@ -892,7 +951,7 @@ class Recovery:
 
     def prepare(self, *, candidate_tree: str, old_tree: dict[str, str],
                 new_tree: dict[str, str], new_meta: dict[str, bytes],
-                checkpoint: Callable[[str], None] | None = None) -> dict:
+                checkpoint: Callable[[str], None] | None = None) -> RecoveryJournal:
         """Snapshot all rollback bytes before a future caller stops the Agent.
 
         No original Agent path changes here. A failure or SIGKILL before the
@@ -907,7 +966,7 @@ class Recovery:
         self._tree(AGENT, old_tree)
         self._tree(candidate_tree, new_tree)
         old_payloads = {}
-        metadata = {}
+        metadata: dict[str, MetaChange] = {}
         for name, mode, limit in META:
             old = self._read(name, limit, mode=mode)
             need(old is not None and old[1]["gid"] == self.group, "META_CHANGED")
@@ -929,7 +988,7 @@ class Recovery:
         _fsync_directory(self.path(ROOT))
         if checkpoint:
             checkpoint("txn-created")
-        marker = {"protocol": 1, "old_tree": old_tree,
+        marker: RecoveryMarker = {"protocol": 1, "old_tree": old_tree,
                   "old_meta": {name: metadata[name]["old"] for name, _mode, _limit in META},
                   "guards": guards}
         self._write_marker(PREPARING, marker)
@@ -968,7 +1027,7 @@ class Recovery:
             checkpoint("marker-removed")
         return journal
 
-    def _check_meta(self, journal: dict) -> None:
+    def _check_meta(self, journal: RecoveryJournal) -> None:
         for index, (name, mode, limit) in enumerate(META):
             record = journal["meta"][name]
             self._meta_bytes(index, old=True, limit=limit, expected=record["old"])
@@ -978,10 +1037,10 @@ class Recovery:
                  current[1]["sha256"] in (record["old"], record["new"]),
                  "META_CHANGED")
 
-    def _tree_version(self, journal: dict) -> str:
+    def _tree_version(self, journal: RecoveryJournal) -> str:
         for version in ("old", "new"):
             try:
-                self._tree(AGENT, journal[version + "_tree"])
+                self._tree(AGENT, journal["old_tree"] if version == "old" else journal["new_tree"])
             except RecoveryError:
                 continue
             return version
@@ -1004,6 +1063,7 @@ class Recovery:
              agent_stopped(), "QUIESCENCE_REQUIRED")
         need(self._load_marker(PREPARING) is None and
              self._load_marker(RECOVERED) is None, "TRANSACTION_NOT_READY")
+        journal = cast("RecoveryJournal", journal)
         self._validate_guards(journal["guards"])
         self._require_trial_dropin()
         self._check_meta(journal)
@@ -1040,6 +1100,7 @@ class Recovery:
         need(journal is not None and journal["phase"] == "switched" and
              agent_stopped() and remote_lease_active() and supervisor_active() and
              agent_idle_proven(), "TRIAL_GATE_REQUIRED")
+        journal = cast("RecoveryJournal", journal)
         self._require_trial_dropin()
         self._check_meta(journal)
         self._tree(OLD_AGENT, journal["old_tree"])
@@ -1056,6 +1117,7 @@ class Recovery:
         need(journal is not None and journal["phase"] == "trial" and
              agent_running() and agent_healthy() and remote_lease_active() and
              supervisor_active() and agent_idle_proven(), "COMMIT_GATE_REQUIRED")
+        journal = cast("RecoveryJournal", journal)
         self._require_trial_dropin()
         self._check_meta(journal)
         self._tree(OLD_AGENT, journal["old_tree"])
@@ -1146,7 +1208,7 @@ class Recovery:
         self._remove_trial_dropin(journal["guards"])
         if checkpoint:
             checkpoint("trial-dropin-removed")
-        marker = {"protocol": 1, "old_tree": journal["old_tree"],
+        marker: RecoveryMarker = {"protocol": 1, "old_tree": journal["old_tree"],
                   "old_meta": {name: journal["meta"][name]["old"]
                                for name, _mode, _limit in META},
                   "guards": journal["guards"]}
