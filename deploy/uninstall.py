@@ -23,6 +23,11 @@ if TYPE_CHECKING:
 else:
     import uninstall_hub as hub
 
+if TYPE_CHECKING:
+    from deploy import service_accounts as accounts
+else:
+    import service_accounts as accounts
+
 _HUB_MARKER = '/var/lib/sovagrid/.managed-by-run-sh'
 _HUB_PATHS = (
     '/opt/sovagrid-src', '/etc/sovagrid-hub', _HUB_MARKER,
@@ -114,14 +119,14 @@ def cleanup_old_programs(*, plan: bool) -> int:
 def service_accounts_only(*, plan: bool, remove_legacy: bool) -> int:
     """Finish checked account cleanup after an earlier uninstaller removed Hub."""
     ensure_no_runtime()
-    selected = hub.accounts.review(remove_legacy=remove_legacy)
-    hub.accounts.display(selected)
+    selected = accounts.review(remove_legacy=remove_legacy)
+    accounts.display(selected)
     if not selected['users'] and not selected['groups']:
         print('SovaGrid: Установка уже удалена или не выполнялась. Сохранённые данные оставлены на месте.')
         return 0
     with hub.installed.installation_lock():
         ensure_no_runtime()
-        if selected != hub.accounts.review(remove_legacy=remove_legacy):
+        if selected != accounts.review(remove_legacy=remove_legacy):
             raise Refused('Список служебных аккаунтов изменился. Получите новый план.')
         if plan:
             return 0
@@ -133,8 +138,8 @@ def service_accounts_only(*, plan: bool, remove_legacy: bool) -> int:
                 print('Удаление отменено.')
                 return 0
         ensure_no_runtime()
-        hub.accounts.check(selected, stopped=True)
-        retained = hub.accounts.retained_paths(selected)
+        accounts.check(selected, stopped=True)
+        retained = accounts.retained_paths(selected)
         hub.remove_local([], [], retained, account_plan=selected)
     print('SovaGrid: Служебные аккаунты удалены. Рабочие файлы сохранены.')
     return 0
@@ -206,7 +211,7 @@ def main(argv: list[str]) -> int:
             return cleanup_old_programs(plan=argv == ['--plan'])
         return service_accounts_only(plan=argv == ['--plan'], remove_legacy=remove_legacy)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError, Refused,
-            hub.UninstallError, hub.installed.UpdateFailure, hub.accounts.AccountError,
+            hub.UninstallError, hub.installed.UpdateFailure, accounts.AccountError,
             hub.recovery.RecoveryError) as error:
         print(f'SovaGrid: {error}', file=sys.stderr)
         return 1
