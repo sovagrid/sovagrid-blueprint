@@ -24,9 +24,11 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Iterator
+from typing import IO, Callable
+from collections.abc import Iterator
 
 from .askpass import helper_path
+from .installer_transport import ProcessOwner
 from .core import ConnectionOptions, TunnelError, _safe_config_directory, _ssh_config
 from .remote_update import REMOTE_SCRIPT
 from .server_status import STATUS_COMMAND, STATUS_MARKER, STATUS_SCRIPT, ServerStatus, parse_status
@@ -520,7 +522,7 @@ class FeatureState:
     cas_sha256: str | None = None
 
     @classmethod
-    def from_markers(cls, markers: list[str]) -> "FeatureState":
+    def from_markers(cls, markers: list[str]) -> FeatureState:
         values = []
         for name in ("WIREGUARD", "TERMINAL", "FILES", "JOURNAL", "JOURNAL_CONFIGURED", "JOURNAL_SUPPORTED"):
             matching = [marker for marker in markers if marker in (f"SG_FEATURE:{name}:0", f"SG_FEATURE:{name}:1")]
@@ -540,7 +542,12 @@ class FeatureState:
         cas = [match.group(1) for marker in markers if (match := _FEATURE_CAS_MARKER.fullmatch(marker))]
         if len(cas) > 1:
             raise InstallError("Сервер прислал противоречивую версию состояния")
-        return cls(*values, units, *container_values, cas[0] if cas else None)
+        return cls(
+            wireguard=values[0], terminal=values[1], files=values[2], journal=values[3],
+            journal_configured=values[4], journal_supported=values[5], journal_units=units,
+            containers=container_values[0], containers_configured=container_values[1],
+            containers_supported=container_values[2], cas_sha256=cas[0] if cas else None,
+        )
 
     def covers(self, selected: InstallFeatures) -> bool:
         return (not selected.wireguard or self.wireguard) and \
@@ -842,13 +849,13 @@ class ServerInstaller:
 
     def __init__(
         self, options: ConnectionOptions, *,
-        popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+        popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
         progress: Callable[[str], None] | None = None,
     ) -> None:
         self.options = options.validated()
         self._popen = popen
         self._progress = progress or (lambda _message: None)
-        self._process: subprocess.Popen | None = None
+        self._process: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
 
     @contextmanager
@@ -863,8 +870,8 @@ class ServerInstaller:
         finally:
             config_dir.cleanup()
 
-    def _ssh(self, config: str, helper: str, command: str, *, input_file=None,
-             privileged: bool = True) -> subprocess.Popen:
+    def _ssh(self, config: str, helper: str, command: str, *, input_file: IO[bytes] | int | None = None,
+             privileged: bool = True) -> subprocess.Popen[bytes]:
         ssh = shutil.which(self.options.ssh_executable)
         if ssh is None:
             raise InstallError("Не найден системный OpenSSH; установите ssh и повторите")
@@ -889,7 +896,7 @@ class ServerInstaller:
             self._process = process
         return process
 
-    def _read_markers(self, process: subprocess.Popen, *, timeout: float) -> list[str]:
+    def _read_markers(self, process: subprocess.Popen[bytes], *, timeout: float) -> list[str]:
         markers: list[str] = []
         timed_out = threading.Event()
 
@@ -936,7 +943,7 @@ class ServerInstaller:
             raise InstallError(_REFUSALS[refusal])
         return markers
 
-    def _read_bounded(self, process: subprocess.Popen, *, timeout: float, limit: int = 4096) -> bytes:
+    def _read_bounded(self: ProcessOwner, process: subprocess.Popen[bytes], *, timeout: float, limit: int = 4096) -> bytes:
         """Read a small fixed remote status without displaying arbitrary SSH output."""
         timed_out = threading.Event()
 

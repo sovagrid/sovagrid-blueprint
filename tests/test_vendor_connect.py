@@ -70,7 +70,6 @@ assert sys.modules['sovagrid_connect.agent_enrollment'].__file__.startswith(sys.
     def test_ubuntu_relative_import_closure_stays_explicit(self):
         sync = load_sync()
         selected_modules = {Path(name).stem for name in sync.SELECTED_FILES if name.endswith('.py')}
-        optional_desktop_only = {('core', 'ssh_grant'), ('enrollment_journal', 'keygen')}
         for name in sync.SELECTED_FILES:
             if not name.endswith('.py'):
                 continue
@@ -78,8 +77,7 @@ assert sys.modules['sovagrid_connect.agent_enrollment'].__file__.startswith(sys.
             tree = ast.parse((VENDOR / name).read_text(encoding='utf-8'), filename=name)
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
-                    self.assertTrue(node.module in selected_modules or
-                        (module, node.module) in optional_desktop_only,
+                    self.assertTrue(node.module in selected_modules,
                         f'{module} imports an unvendored runtime module {node.module}')
 
 

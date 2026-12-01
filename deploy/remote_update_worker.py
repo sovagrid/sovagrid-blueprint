@@ -148,6 +148,17 @@ WEB_RESTORE_REQUIRED = (
     'sovagrid-blueprint/vendor/connect/sovagrid_connect/promotion_remote.py',
     'sovagrid-blueprint/vendor/connect/sovagrid_connect/release_feed_remote.py',
     'sovagrid-blueprint/vendor/connect/sovagrid_connect/theme.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/enrollment_types.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/enrollment_records.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/public_web_types.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/windows_types.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/remote_feature_types.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/host_backup_types.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/portable_restore_types.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/installer_transport.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/ssh_grant.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/keygen.py',
+    'sovagrid-blueprint/vendor/connect/sovagrid_connect/platform_types.py',
     'sovagrid-blueprint/vendor/connect/SOURCE.json',
 )
 WEB_AGENT_MARKER_CONTENT = b'SOVAGRID_WEB_AGENT_INSTALL_V1\n'

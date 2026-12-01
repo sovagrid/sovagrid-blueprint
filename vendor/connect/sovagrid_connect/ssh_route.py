@@ -10,11 +10,13 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+from typing import TypeVar
 
 
 _USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z")
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 MAX_SSH_HOPS = 16
+OptionsT = TypeVar("OptionsT", bound="ConnectionOptions")
 
 
 def _host(value: str, field: str) -> str:
@@ -42,7 +44,7 @@ def _user(value: str, field: str) -> str:
     return value
 
 
-def _port(value: int, field: str, *, allow_zero: bool = False) -> int:
+def _port(value: object, field: str, *, allow_zero: bool = False) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not (0 if allow_zero else 1) <= value <= 65535:
         raise ValueError(f"{field}: expected port {0 if allow_zero else 1}–65535")
     return value
@@ -111,7 +113,7 @@ class ConnectionOptions:
         return (SSHJumpHost(self.jump_host, self.jump_user or self.user, self.jump_port,
                             self.jump_identity, self.jump_host_key_alias),)
 
-    def validated(self) -> "ConnectionOptions":
+    def validated(self: OptionsT) -> OptionsT:
         if self.jump_user and not self.jump_host:
             raise ValueError("jump_user requires jump_host")
         if self.jump_identity and not self.jump_host:
@@ -162,17 +164,24 @@ class ChainedConnectionOptions(ConnectionOptions):
 
 def connection_with_ssh_hops(options: ConnectionOptions, hops: tuple[SSHJumpHost, ...]) -> ConnectionOptions:
     """Use the existing options model for a direct connection or a single hop."""
-    target = dict(host=options.host, user=options.user, port=options.port,
-                  identity=options.identity, host_key_alias=options.host_key_alias,
-                  local_port=options.local_port, remote_port=options.remote_port,
-                  ssh_executable=options.ssh_executable)
+    target = ConnectionOptions(
+        host=options.host, user=options.user, port=options.port,
+        identity=options.identity, host_key_alias=options.host_key_alias,
+        local_port=options.local_port, remote_port=options.remote_port,
+        ssh_executable=options.ssh_executable,
+    )
     if not hops:
-        return ConnectionOptions(**target)
+        return target
     if len(hops) == 1:
         hop = hops[0]
-        return ConnectionOptions(**target, jump_host=hop.host, jump_user=hop.user, jump_port=hop.port,
-                                 jump_identity=hop.identity, jump_host_key_alias=hop.host_key_alias)
-    return ChainedConnectionOptions(**target, hops=hops)
+        return replace(target, jump_host=hop.host, jump_user=hop.user, jump_port=hop.port,
+                       jump_identity=hop.identity, jump_host_key_alias=hop.host_key_alias)
+    return ChainedConnectionOptions(
+        host=target.host, user=target.user, port=target.port,
+        identity=target.identity, host_key_alias=target.host_key_alias,
+        local_port=target.local_port, remote_port=target.remote_port,
+        ssh_executable=target.ssh_executable, hops=hops,
+    )
 
 
 def display_ssh_endpoint(host: str, port: int) -> str:

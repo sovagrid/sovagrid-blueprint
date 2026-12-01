@@ -2,8 +2,21 @@
 # Copyright (C) 2026 Jigokuraku01
 """Exact-source preflight before reviewing or changing the signed feed."""
 
-SOURCE_PROOF = r'''
-import hashlib, json, os, pathlib, re, stat, subprocess, sys
+SOURCE_PROOF = r'''from __future__ import annotations
+from typing import TypedDict, cast
+
+class FeedDocument(TypedDict):
+    state_revision: str
+    enabled: bool
+    available_keys: dict[str, str]
+
+class FeedProof(TypedDict):
+    protocol: int
+    source_manifest_sha256: str
+    units_verified: bool
+    feed: FeedDocument
+
+import hashlib, json, os, pathlib, re, stat, sys
 
 ROOT = pathlib.Path('/opt/sovagrid-src')
 DEPLOY = ROOT / 'sovagrid-blueprint/deploy'
@@ -24,30 +37,30 @@ REQUIRED = {'sovagrid-blueprint/deploy/release_feed.py',
 class Refused(Exception):
     pass
 
-def need(value, code):
+def need(value: object, code: str) -> None:
     if not value:
         raise Refused(code)
 
-def unique(pairs):
+def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         need(key not in result, 'JSON')
         result[key] = value
     return result
 
-def checked_dir(path):
+def checked_dir(path: pathlib.Path) -> None:
     info = path.lstat()
     need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
          'SOURCE_OWNER')
 
-def checked_file(path, modes, limit):
+def checked_file(path: pathlib.Path, modes: set[int], limit: int) -> bytes:
     info = path.lstat()
     need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1 and
          stat.S_IMODE(info.st_mode) in modes and 0 <= info.st_size <= limit,
          'SOURCE_FILE')
     return path.read_bytes()
 
-def source(expected):
+def source(expected: str) -> dict[str, str]:
     need(os.geteuid() == 0 and SHA.fullmatch(expected) is not None, 'ROOT_OR_DIGEST')
     checked_dir(pathlib.Path('/opt'))
     checked_dir(ROOT)
@@ -63,7 +76,7 @@ def source(expected):
     need(REQUIRED <= set(hashes) and len(hashes) <= 4096 and
          {path.name for path in ROOT.iterdir()} == COMPONENTS | {'sovagrid-bundle.json'},
          'SOURCE_MANIFEST')
-    actual = set()
+    actual: set[str] = set()
     total = 0
     for parent, dirs, files in os.walk(ROOT, followlinks=False):
         checked_dir(pathlib.Path(parent))
@@ -94,12 +107,14 @@ def source(expected):
              type(record['file_count']) is int and
              record['file_count'] == sum(path.startswith(name + '/') for path in hashes),
              'SOURCE_MANIFEST')
-    return hashes
+    return cast(dict[str, str], hashes)
 
 '''
 
 FEED_PROOF = r'''
-def units(hashes):
+from collections.abc import Mapping
+import subprocess
+def units(hashes: Mapping[str, str]) -> bool:
     checked_dir(UNITS)
     names = ('sovagrid-release-feed.service', 'sovagrid-release-feed.timer')
     if not MARKER.exists() and not MARKER.is_symlink():
@@ -115,7 +130,7 @@ def units(hashes):
              hashlib.sha256(installed).hexdigest() == hashes[relative], 'UNIT_CONTENT')
     return True
 
-def feed_status(expected):
+def feed_status(expected: str) -> FeedProof:
     hashes = source(expected)
     installed = units(hashes)
     result = subprocess.run(['/usr/bin/python3', '-I', str(DEPLOY / 'release_feed.py'),
@@ -141,12 +156,12 @@ def feed_status(expected):
          SHA.fullmatch(report['state_revision']) is not None,
          'FEED_STATUS')
     return {'protocol': 1, 'source_manifest_sha256': expected,
-            'units_verified': installed, 'feed': report}
+            'units_verified': installed, 'feed': cast(FeedDocument, report)}
 
 '''
 
 SCRIPT = SOURCE_PROOF + FEED_PROOF + r'''
-def status(expected):
+def status(expected: str) -> None:
     print(json.dumps(feed_status(expected), sort_keys=True, separators=(',', ':')))
 
 try:
@@ -161,7 +176,7 @@ except (Refused, OSError, ValueError, TypeError, subprocess.SubprocessError) as 
 MUTATION_SCRIPT = SOURCE_PROOF + FEED_PROOF + r'''
 KEY_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}\Z')
 
-def mutate(expected, action, revision, key_id):
+def mutate(expected: str, action: str, revision: str, key_id: str) -> None:
     need(SHA.fullmatch(revision) is not None and action in ('enable', 'disable'), 'ARGS')
     current = feed_status(expected)
     report = current['feed']

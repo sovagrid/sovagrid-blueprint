@@ -11,13 +11,14 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-from typing import Callable
+from typing import Callable, cast
 
 from .approved_manifest import ApprovedManifestMixin
 from .core import ConnectionOptions
 from .host_backup_remote import SCRIPT
 from .host_backup_request import HostBackupRequest, HostBackupRequestStore
 from .host_backup_transfer import export_portable_files
+from .host_backup_types import PortableReceipt
 from .hub_backup import _object
 from .installer import InstallError
 from .promotion import PromotionController
@@ -179,14 +180,14 @@ class HostBackupOperation:
 @dataclass(frozen=True)
 class HostPortableOperation:
     operation: HostBackupOperation
-    image_receipt: dict | None
+    image_receipt: PortableReceipt | None
 
 
 @dataclass(frozen=True)
 class HostPortablePair:
     operation: HostBackupOperation
     archive: HostArchive
-    image_receipt: dict
+    image_receipt: PortableReceipt
     image_count: int
     image_bytes: int
     platforms: dict[str, dict[str, str]]
@@ -202,7 +203,7 @@ class HostBackupRejected(InstallError):
 
 class HostBackupController(ApprovedManifestMixin):
     def __init__(self, options: ConnectionOptions, *, approved_manifest_sha256: str | tuple[str, ...] | None,
-                 popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+                 popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
                  progress: Callable[[str], None] | None = None,
                  transport: PromotionController | None = None,
                  request_store: HostBackupRequestStore | None = None) -> None:
@@ -270,7 +271,7 @@ class HostBackupController(ApprovedManifestMixin):
         return HostArchive(_id(value["id"]), value["created_at"], value["layout"],
                            value["bytes"], value["files"], verified)
 
-    def _action(self, action: str, identity: str | None = None) -> dict:
+    def _action(self, action: str, identity: str | None = None) -> dict[str, object]:
         if action not in ("plan", "list", "create", "verify") or (identity is None) != (action != "verify"):
             raise InstallError("Недопустимое действие с полной копией")
         argument = "" if identity is None else " " + _id(identity)
@@ -333,7 +334,7 @@ class HostBackupController(ApprovedManifestMixin):
         archives = tuple(self._archive(item, verified=False) for item in records)
         if len({item.id for item in archives}) != len(archives):
             raise InstallError("Сервер прислал повторяющиеся полные копии")
-        return HostBackupState(self.options, self.approved_manifest_sha256, archives, plan)
+        return HostBackupState(self.options, self._required_manifest(), archives, plan)
 
     def verify(self, identity: str) -> HostArchive:
         self._source()
@@ -399,8 +400,9 @@ class HostBackupController(ApprovedManifestMixin):
         return HostBackupOperation(request_id, value["phase"], archive,
                                    value["error"], value["created_at"])
 
-    def _receipt(self, value: object, archive: HostArchive,
-                 expected_manifest_sha256: str | None) -> dict:
+    @staticmethod
+    def _receipt(value: object, archive: HostArchive,
+                 expected_manifest_sha256: str | None) -> PortableReceipt:
         keys = {"protocol", "host_archive_id", "host_archive_sha256",
                 "source_manifest_sha256", "images_sha256", "images",
                 "container_ids", "exported_configs", "rootfs_sha256",
@@ -462,7 +464,7 @@ class HostBackupController(ApprovedManifestMixin):
                     not set(hashes).issubset(states) or
                     any(states[name]["sha256"] != digest for name, digest in hashes.items())):
                 raise InstallError("Сервер прислал неверную квитанцию переносимой копии")
-        return value
+        return cast(PortableReceipt, value)
 
     def _portable_operation(self, value: object, identity: str,
                             expected_manifest_sha256: str | None) -> HostPortableOperation:
@@ -483,7 +485,7 @@ class HostBackupController(ApprovedManifestMixin):
         return HostPortableOperation(operation, receipt)
 
     def _operation_action(self, action: str, request_id: str | None = None,
-                          *, portable: bool = False) -> dict:
+                          *, portable: bool = False) -> dict[str, object]:
         if action not in ("start", "start-portable", "status", "portable-status",
                            "recover", "list") or (
                 request_id is None) != (action == "list"):
@@ -519,7 +521,7 @@ class HostBackupController(ApprovedManifestMixin):
             raise HostBackupRejected(error, ERRORS.get(error, "Сервер отказал в задании полной копии."))
         return value
 
-    def _verify_portable_images(self, archive_id: str) -> dict:
+    def _verify_portable_images(self, archive_id: str) -> dict[str, object]:
         self._source(portable=True)
         command = (self.transport._privileged + "/usr/bin/python3 -B -I " +
                    "/opt/sovagrid-src/sovagrid-blueprint/deploy/host_image_export.py " +
@@ -656,7 +658,7 @@ class HostBackupController(ApprovedManifestMixin):
         try:
             value = self._operation_action("start", identity)
             return self._operation(value, identity)
-        except HostBackupRejected as exc:
+        except HostBackupRejected:
             # A structured start refusal is definitive: the server writes an
             # accepted journal before it can return ok:true. Remove only our
             # exact local marker so the user can revise the plan and retry.

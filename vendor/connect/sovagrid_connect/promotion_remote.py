@@ -7,7 +7,9 @@ The archive is sent on stdin; it is never interpolated into a shell command.
 Remote stdout contains fixed markers, while detailed logs remain root-only.
 """
 
-STAGE_SCRIPT = r'''
+STAGE_SCRIPT = r'''from __future__ import annotations
+from typing import IO, cast
+
 import ctypes
 import fcntl
 import hashlib
@@ -30,14 +32,14 @@ REQUIRED = {HELPER, 'sovagrid-blueprint/run.sh', 'sovagrid-blueprint/deploy/comp
             'sovagrid-web/deploy/Caddyfile.container',
             'sovagrid-agent/deploy/sovagrid-agent.service',
             'sovagrid-vpn/deploy/sovagrid-vpn-status.service'}
-archive_path = None
-stage = None
+archive_path: str | None = None
+stage: Path | None = None
 
-def need(value):
+def need(value: object) -> None:
     if not value:
         raise RuntimeError('refused')
 
-def lock():
+def lock() -> int:
     path = Path('/run/sovagrid-promotion.lock')
     need(not path.is_symlink())
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
@@ -46,7 +48,7 @@ def lock():
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     return fd
 
-def inspect(helper):
+def inspect(helper: Path) -> None:
     reply = subprocess.run(['python3', str(helper), 'inspect'], stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            check=False, timeout=40, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
@@ -79,8 +81,8 @@ try:
         os.fsync(stream.fileno())
     need(count > 0 and digest.hexdigest() == expected_archive)
     stage = Path(tempfile.mkdtemp(prefix='.sovagrid-promotion-source-', dir='/opt'))
-    hashes = {}
-    names = set()
+    hashes: dict[str, str] = {}
+    names: set[str] = set()
     expanded = 0
     with tarfile.open(archive_path, 'r:gz') as archive:
         need(not archive.pax_headers)
@@ -103,7 +105,7 @@ try:
             expanded += member.size
             need(expanded <= 256 * 1024 * 1024 and len(hashes) < 4096)
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-            source = archive.extractfile(member)
+            source = cast(IO[bytes], archive.extractfile(member))
             need(source is not None)
             descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                                  getattr(os, 'O_NOFOLLOW', 0), member.mode)
@@ -150,7 +152,9 @@ finally:
 '''
 
 
-ACTION_SCRIPT = r'''
+ACTION_SCRIPT = r'''from __future__ import annotations
+from typing import IO, cast
+
 import fcntl
 import hashlib
 import json
@@ -166,11 +170,11 @@ HELPER = SOURCE / 'sovagrid-blueprint/deploy/promote_agent_only.py'
 RUN = SOURCE / 'sovagrid-blueprint/run.sh'
 LOG_DIR = Path('/var/lib/sovagrid-promotion')
 
-def need(value):
+def need(value: object) -> None:
     if not value:
         raise RuntimeError('refused')
 
-def inspect():
+def inspect() -> str:
     reply = subprocess.run(['python3', str(HELPER), 'inspect'], stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            check=False, timeout=40, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
@@ -180,9 +184,9 @@ def inspect():
          state.get('external_agent_preserved') is True and
          state.get('pinned_manifest_sha256') == expected_manifest and
          state.get('source_manifest_sha256') == expected_manifest)
-    return state['phase']
+    return cast(str, state['phase'])
 
-def private_log(name):
+def private_log(name: str) -> int:
     info = LOG_DIR.lstat()
     need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700)
     path = LOG_DIR / name
@@ -241,9 +245,9 @@ try:
                                    env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
         remaining = 2 * 1024 * 1024
         truncated = False
-        with process.stdout:
+        with cast(IO[bytes], process.stdout) as command_output:
             while True:
-                chunk = process.stdout.read(64 * 1024)
+                chunk = command_output.read(64 * 1024)
                 if not chunk:
                     break
                 kept = chunk[:remaining]

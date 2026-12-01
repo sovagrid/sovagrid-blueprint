@@ -27,8 +27,26 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: sovagrid/sovagrid-web
-          ref: 9378e3a2bd3ab90b410f3c85ddcd963dcbe51748
+          ref: daa0476ae9aabbdba05014b409f7db856dabd419
           path: fixture-web
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: sovagrid/sovagrid-hub
+          ref: 712c4d55c90b4096a9f1062727821053a6a87eed
+          path: fixture-hub
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: sovagrid/sovagrid-agent
+          ref: a89528209290a8139edbd364f26b647792d8d890
+          path: fixture-agent
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: sovagrid/sovagrid-vpn
+          ref: 2aae808f442954c178d11d2e66d9558d194246ad
+          path: fixture-vpn
           persist-credentials: false
       - name: Check installer syntax
         run: bash -n run.sh
@@ -40,6 +58,13 @@ jobs:
           for source in (Path('package_server.py'), *Path('deploy').glob('*.py'), *Path('tests').glob('*.py')):
               ast.parse(source.read_text(), filename=str(source))
           PYCODE
+      - name: Check typed production and embedded Python
+        env:
+          MYPYPATH: ${{ github.workspace }}/fixture-hub:${{ github.workspace }}/fixture-agent:${{ github.workspace }}/fixture-vpn
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r fixture-hub/requirements.txt
+          python -m pip install -r requirements-dev.txt
+          python tools/check_python_quality.py
       - name: Validate Compose without starting services
         env:
           SOVAGRID_BOT_TOKEN_FILE: /tmp/sovagrid-test-token
@@ -86,7 +111,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: sovagrid/sovagrid-hub
-          ref: 99ff6fcfbf95f40e382efb1e21e6c442fc0754ba
+          ref: 712c4d55c90b4096a9f1062727821053a6a87eed
           path: fixture-hub
           persist-credentials: false
       - name: Extract the pinned official Caddy binary

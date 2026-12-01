@@ -221,8 +221,9 @@ def remaining_literal_programs() -> Iterator[tuple[str, str]]:
 
 def extract_payloads(directory: Path) -> list[Path]:
     directory.mkdir(parents=True, exist_ok=True)
-    programs = [item for path in sorted(ROOT.rglob("*.sh"))
-                if path.relative_to(ROOT).parts[0] != "tests" for item in shell_programs(path)]
+    shell_paths = [*ROOT.glob("*.sh"), *(ROOT / "bootstrap").rglob("*.sh"),
+                   *(ROOT / "deploy").rglob("*.sh"), *(ROOT / "tools").rglob("*.sh")]
+    programs = [item for path in sorted(shell_paths) for item in shell_programs(path)]
     constants = {relative: string_constants(ROOT / relative) for relative in LITERAL_PROGRAMS}
     for relative, names in LITERAL_PROGRAMS.items():
         for name in names:

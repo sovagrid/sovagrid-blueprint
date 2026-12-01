@@ -423,6 +423,7 @@ restore_target_empty() {
 
 restore_source_and_target_verified() {
   python3 -B -I - "$1" "$2" <<'PY' || die 'reviewed source or restore target changed'
+from __future__ import annotations
 import hashlib
 import importlib.util
 import json
@@ -432,16 +433,27 @@ import re
 import stat
 import sys
 
+from typing import NoReturn, TypedDict, cast
+
+class Component(TypedDict):
+    commit: str
+    file_count: int
+
+class BundleManifest(TypedDict):
+    format: int
+    components: dict[str, Component]
+    sha256: dict[str, str]
+
 root, expected = Path(sys.argv[1]), sys.argv[2]
 
-def reject(reason):
+def reject(reason: str) -> NoReturn:
     raise SystemExit(reason)
 
-def verify_reviewed_source(root, expected, *, anchor=Path('/root'), owner_uid=0):
+def verify_reviewed_source(root: Path, expected: str, *, anchor: Path = Path('/root'), owner_uid: int = 0) -> None:
     components = frozenset(('sovagrid-blueprint', 'sovagrid-hub', 'sovagrid-web',
                             'sovagrid-agent', 'sovagrid-vpn'))
 
-    def checked_directory(path, *, exact_mode=None, required_owner=None):
+    def checked_directory(path: Path, *, exact_mode: int | None = None, required_owner: int | None = None) -> None:
         info = path.lstat()
         owner = owner_uid if required_owner is None else required_owner
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or
@@ -472,15 +484,16 @@ def verify_reviewed_source(root, expected, *, anchor=Path('/root'), owner_uid=0)
     if hashlib.sha256(raw).hexdigest() != expected:
         reject('reviewed source manifest changed')
 
-    def unique_object(pairs):
-        result = {}
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
         for key, value in pairs:
             if key in result:
                 reject('duplicate reviewed source manifest field')
             result[key] = value
         return result
 
-    manifest = json.loads(raw, object_pairs_hook=unique_object)
+    value: object = json.loads(raw, object_pairs_hook=unique_object)
+    manifest = cast('BundleManifest', value)
     if (not isinstance(manifest, dict) or set(manifest) != {'format', 'components', 'sha256'} or
             type(manifest['format']) is not int or manifest['format'] != 1 or
             not isinstance(manifest['components'], dict) or
@@ -518,11 +531,11 @@ def verify_reviewed_source(root, expected, *, anchor=Path('/root'), owner_uid=0)
                 continue
             if relative not in hashes:
                 reject('unexpected reviewed source file')
-            digest = hashlib.sha256()
+            hasher = hashlib.sha256()
             with item.open('rb') as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b''):
-                    digest.update(block)
-            if digest.hexdigest() != hashes[relative]:
+                    hasher.update(block)
+            if hasher.hexdigest() != hashes[relative]:
                 reject('reviewed source file changed')
             seen.add(relative)
     if seen != set(hashes):
@@ -1132,6 +1145,17 @@ for web_restore_file in \
     sovagrid-blueprint/vendor/connect/sovagrid_connect/promotion_remote.py \
     sovagrid-blueprint/vendor/connect/sovagrid_connect/release_feed_remote.py \
     sovagrid-blueprint/vendor/connect/sovagrid_connect/theme.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/enrollment_types.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/enrollment_records.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/public_web_types.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/windows_types.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/remote_feature_types.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/host_backup_types.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/portable_restore_types.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/installer_transport.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/ssh_grant.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/keygen.py \
+    sovagrid-blueprint/vendor/connect/sovagrid_connect/platform_types.py \
     sovagrid-blueprint/vendor/connect/SOURCE.json \
     sovagrid-blueprint/deploy/web_assets.py; do
   [[ -f $source_root/$web_restore_file && ! -L $source_root/$web_restore_file ]] ||
@@ -1516,10 +1540,10 @@ from pathlib import Path
 import runpy
 import sys
 
-source, module, manifest, guarded = sys.argv[1:]
+source_name, module, manifest, guarded = sys.argv[1:]
 security = runpy.run_path(module)
 database = Path(security["DATABASE"])
-source = Path(source)
+source = Path(source_name)
 if os.path.lexists(database):
     required = security["inspect_database"](database, uid=10001, gid=10001)
     if required and not required <= security["bundle_supports"](source):

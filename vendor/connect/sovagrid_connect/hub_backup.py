@@ -52,7 +52,7 @@ ERRORS = {
 }
 
 
-def _object(raw: bytes, maximum: int = 65536) -> dict:
+def _object(raw: bytes, maximum: int = 65536) -> dict[str, object]:
     if len(raw) > maximum:
         raise InstallError("Сервер прислал слишком большой ответ о резервных копиях")
     try:
@@ -107,7 +107,7 @@ class HubRestoreStatus:
 
 class HubBackupController(ApprovedManifestMixin):
     def __init__(self, options: ConnectionOptions, *, approved_manifest_sha256: str | tuple[str, ...] | None,
-                 popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+                 popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
                  progress: Callable[[str], None] | None = None,
                  transport: PromotionController | None = None):
         self.transport = transport or PromotionController(
@@ -149,7 +149,7 @@ class HubBackupController(ApprovedManifestMixin):
                 value["manifest_sha256"] != expected or value["source_verified"] is not True):
             raise InstallError("Код Hub не совпадает с проверенным выпуском. Сервер не изменён")
 
-    def _action(self, action: str, identity: str | None = None) -> dict:
+    def _action(self, action: str, identity: str | None = None) -> dict[str, object]:
         if action not in ("list", "create", "verify") or (identity is None) != (action != "verify"):
             raise InstallError("Недопустимое действие с резервной копией")
         argument = "" if identity is None else " " + _id(identity)
@@ -166,7 +166,8 @@ class HubBackupController(ApprovedManifestMixin):
                                    "Обновите список и проверьте её перед повтором") from exc
             raise
         if code != 0 or value.get("ok") is not True:
-            reason = value.get("error") if isinstance(value.get("error"), str) else ""
+            error_code = value.get("error")
+            reason = error_code if isinstance(error_code, str) else ""
             if action == "create":
                 explanation = ERRORS.get(reason)
                 if explanation is not None:
@@ -178,7 +179,7 @@ class HubBackupController(ApprovedManifestMixin):
         return value
 
     @staticmethod
-    def _details(value: dict, *, verified: bool) -> HubBackupDetails:
+    def _details(value: dict[str, object], *, verified: bool) -> HubBackupDetails:
         keys = {"ok", "id", "created_at", "database_bytes", "telegram_token_included"}
         if verified:
             keys.add("verified")
@@ -204,7 +205,7 @@ class HubBackupController(ApprovedManifestMixin):
             ids = tuple(_id(item) for item in value["ids"])
             if len(set(ids)) != len(ids):
                 raise InstallError("Сервер прислал повторяющиеся резервные копии")
-        return HubBackupState(self.options, self.approved_manifest_sha256, present, ids)
+        return HubBackupState(self.options, self._required_manifest(), present, ids)
 
     def verify(self, identity: str) -> HubBackupDetails:
         self._source()
@@ -226,7 +227,7 @@ class HubBackupController(ApprovedManifestMixin):
         return verified
 
     @staticmethod
-    def _restore_status(value: dict, request_id: str | None = None,
+    def _restore_status(value: dict[str, object], request_id: str | None = None,
                         target_id: str | None = None) -> HubRestoreStatus:
         keys = {"ok", "protocol", "request_id", "target_id", "phase", "safety_id",
                 "plan_id", "hub_running", "error", "created_at"}
@@ -255,7 +256,7 @@ class HubBackupController(ApprovedManifestMixin):
                                 value["created_at"])
 
     def _restore_action(self, action: str, *, request_id: str | None = None,
-                        target_id: str | None = None) -> dict:
+                        target_id: str | None = None) -> dict[str, object]:
         if action == "apply":
             arguments = " apply " + _id(target_id) + " " + _id(request_id)
             timeout = 1800

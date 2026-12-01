@@ -13,6 +13,9 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+from collections.abc import Iterable
+from http.client import HTTPMessage
+from typing import IO
 import os
 from pathlib import Path
 import re
@@ -25,7 +28,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .core import ConnectionOptions
+from .core import ConnectionOptions, Tunnel
 from .installer import (BundleSummary, InstallError, ServerInstaller, _snapshot_with_digest)
 from .promotion_protocol import PromotionState, parse_promotion_state
 from .promotion_remote import ACTION_SCRIPT, STAGE_SCRIPT
@@ -90,7 +93,7 @@ class PromotionController:
     """One reviewed bundle and one confirmed root SSH route per attempt."""
 
     def __init__(self, options: ConnectionOptions, *, approved_archive_sha256: str,
-                 popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+                 popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
                  progress: Callable[[str], None] | None = None) -> None:
         if not isinstance(approved_archive_sha256, str) or _SHA.fullmatch(approved_archive_sha256) is None:
             raise InstallError("Для локального Hub нужен опубликованный проверенный пакет")
@@ -214,12 +217,15 @@ class PromotionController:
 
 
 class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *_args, **_kwargs):
+    def redirect_request(
+        self, req: Request, fp: IO[bytes], code: int, msg: str,
+        headers: HTTPMessage, newurl: str,
+    ) -> None:
         return None
 
 
-def _unique_object(pairs):
-    value = {}
+def _unique_object(pairs: Iterable[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
     for key, item in pairs:
         if key in value:
             raise ValueError("Повторяющееся поле Hub")
@@ -227,7 +233,7 @@ def _unique_object(pairs):
     return value
 
 
-def verify_promoted_panel(tunnel, local_server_id: str) -> None:
+def verify_promoted_panel(tunnel: Tunnel, local_server_id: str) -> None:
     """Prove /healthz via Tunnel.start, then a fresh local Agent via Hub API.
 
     The temporary admin grant and bearer exist only in memory. The Hub's
@@ -250,8 +256,8 @@ def verify_promoted_panel(tunnel, local_server_id: str) -> None:
         raise InstallError("ID локального Agent не подтверждён") from exc
     opener = build_opener(ProxyHandler({}), _NoRedirect())
 
-    def request(method: str, path: str, *, body: dict | None = None, bearer: str | None = None,
-                limit: int = 256 * 1024) -> tuple[dict, int | None]:
+    def request(method: str, path: str, *, body: dict[str, object] | None = None, bearer: str | None = None,
+                limit: int = 256 * 1024) -> tuple[dict[str, object], int | None]:
         data = json.dumps(body, separators=(",", ":")).encode("ascii") if body is not None else None
         headers = {"Accept": "application/json"}
         if data is not None:

@@ -30,7 +30,7 @@ STATUS_COMMAND = (
 # The second argument exists only for local fixture tests. The SSH command
 # above never passes one, so the actual probe always inspects the real host.
 _MANAGED_VPN_SOURCE_CHECK = r'''
-def managed_vpn_source(root=None, owner=0):
+def managed_vpn_source(root: 'Path | str | None'=None, owner: 'int'=0) -> 'bool':
     'Recognize only a root-owned, hash-closed Agent VPN extension; never execute it.'
     import hashlib
     import json
@@ -39,6 +39,13 @@ def managed_vpn_source(root=None, owner=0):
     import re
     import stat
     import time
+    from collections.abc import Mapping, Sequence
+    from typing import Literal, TypedDict, cast, overload
+
+    class Receipt(TypedDict):
+        source_files: dict[str, str]
+        package_files: dict[str, str]
+        garbage_stage: "str | None"
 
     root = Path('/') if root is None else Path(root)
     descriptor = None
@@ -47,11 +54,11 @@ def managed_vpn_source(root=None, owner=0):
     part = re.compile(r'[A-Za-z0-9_.-]+\Z')
     stage = re.compile(r'/opt/\.sovagrid-vpn-source-[0-9a-f]{32}\Z')
 
-    def need(value):
+    def need(value: 'object') -> 'None':
         if not value or time.monotonic() > deadline:
             raise ValueError('invalid managed VPN namespace')
 
-    def checked(fd, directory=False, mode=None):
+    def checked(fd: 'int', directory: 'bool'=False, mode: 'int | None'=None) -> 'os.stat_result':
         info = os.fstat(fd)
         need(info.st_uid == owner and not info.st_mode & 0o022 and
              (stat.S_ISDIR(info.st_mode) if directory else
@@ -59,16 +66,16 @@ def managed_vpn_source(root=None, owner=0):
         need(mode is None or stat.S_IMODE(info.st_mode) == mode)
         return info
 
-    def entries(fd, limit):
-        names = []
+    def entries(fd: 'int', limit: 'int') -> 'list[str]':
+        names: list[str] = []
         with os.scandir(fd) as iterator:
             for entry in iterator:
                 need(len(names) < limit)
                 names.append(entry.name)
         return names
 
-    def directory(path):
-        fd = os.dup(descriptor)
+    def directory(path: 'str') -> 'int':
+        fd = os.dup(cast(int, descriptor))
         try:
             for name in Path(path).parts[1:]:
                 need(part.fullmatch(name) is not None and name not in ('.', '..'))
@@ -82,7 +89,13 @@ def managed_vpn_source(root=None, owner=0):
             os.close(fd)
             raise
 
-    def read(fd, name, limit, *, digest=False, mode=None, attempt=0):
+    @overload
+    def read(fd: int, name: str, limit: int, *, digest: Literal[True], mode: "int | None" = None, attempt: int = 0) -> str: ...
+    @overload
+    def read(fd: int, name: str, limit: int, *, digest: Literal[False] = False, mode: "int | None" = None, attempt: int = 0) -> bytes: ...
+    @overload
+    def read(fd: int, name: str, limit: int, *, digest: bool = False, mode: "int | None" = None, attempt: int = 0) -> "bytes | str": ...
+    def read(fd: 'int', name: 'str', limit: 'int', *, digest: 'bool'=False, mode: 'int | None'=None, attempt: 'int'=0) -> 'bytes | str':
         nonlocal consumed
         child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                         dir_fd=fd)
@@ -117,7 +130,7 @@ def managed_vpn_source(root=None, owner=0):
         finally:
             os.close(child)
 
-    def closed(path, allowed, required=()):
+    def closed(path: 'str', allowed: 'Sequence[str] | set[str]', required: 'Sequence[str] | set[str]'=()) -> 'tuple[int, set[str]]':
         fd = directory(path)
         try:
             names = set(entries(fd, 16))
@@ -127,31 +140,32 @@ def managed_vpn_source(root=None, owner=0):
             raise
         return fd, names
 
-    def unique(pairs):
+    def unique(pairs: 'list[tuple[str, object]]') -> 'dict[str, object]':
         result = {}
         for key, value in pairs:
             need(key not in result)
             result[key] = value
         return result
 
-    def document(raw):
+    def document(raw: 'bytes') -> 'object':
         value = json.loads(raw, object_pairs_hook=unique)
         need(json.dumps(value, sort_keys=True, separators=(',', ':'),
                         ensure_ascii=False, allow_nan=False).encode() == raw)
         return value
 
-    def hashes(value):
+    def hashes(value: 'object') -> 'None':
         need(type(value) is dict and 1 <= len(value) <= 4096)
-        for name, digest in value.items():
+        for name, digest in cast(Mapping[str, object], value).items():
             need(type(name) is str and len(name) <= 255 and
                  all(piece not in ('', '.', '..') and part.fullmatch(piece)
                      for piece in name.split('/')) and type(digest) is str and sha.fullmatch(digest))
 
-    def receipt(value):
+    def receipt(value: 'object') -> 'None':
         need(type(value) is dict and set(value) == {'protocol', 'phase', 'source_manifest_sha256',
              'source_files', 'package_files', 'garbage_stage'} and type(value['protocol']) is int and
              value['protocol'] == 1 and value['phase'] == 'active' and
              type(value['source_manifest_sha256']) is str and sha.fullmatch(value['source_manifest_sha256']))
+        value = cast(Receipt, value)
         hashes(value['source_files'])
         hashes(value['package_files'])
         required = {'LICENSE', 'NOTICE', 'ATTRIBUTION.md', 'deploy/install-amnezia-control.py',
@@ -165,7 +179,7 @@ def managed_vpn_source(root=None, owner=0):
         need(value['garbage_stage'] is None or type(value['garbage_stage']) is str and
              stage.fullmatch(value['garbage_stage']))
 
-    def tree(path, expected):
+    def tree(path: 'str', expected: 'Mapping[str, str]') -> 'None':
         directories = {''}
         caches = set()
         for name in expected:
@@ -175,7 +189,7 @@ def managed_vpn_source(root=None, owner=0):
                 caches.add('/'.join(parents + ['__pycache__']))
         found = set()
 
-        def walk(fd, prefix=''):
+        def walk(fd: 'int', prefix: 'str'='') -> 'None':
             nonlocal visited
             for name in entries(fd, 4096):
                 visited += 1
@@ -217,7 +231,7 @@ def managed_vpn_source(root=None, owner=0):
         opened.append(fd)
         checked(fd, directory=True, mode=0o700)
         raw = read(fd, 'state.json', 512 * 1024, mode=0o600)
-        state = document(raw)
+        state = cast(Receipt, document(raw))
         receipt(state)
         if '.lock' in names:
             need(read(fd, '.lock', 0, mode=0o600) == b'')
@@ -275,19 +289,21 @@ import shutil
 import stat
 import subprocess
 import sys
+from typing import NoReturn
 ''' + _MANAGED_VPN_SOURCE_CHECK + r'''
 root = Path(sys.argv[1]) if len(sys.argv) == 2 else Path('/')
 SOVAGRID_MIN_PYTHON = '3.10'
 SOVAGRID_MIN_SYSTEMD = '247'
 
-def runtime_supported():
+def runtime_supported() -> 'bool':
     if sys.platform != 'linux' or sys.version_info < tuple(map(int, SOVAGRID_MIN_PYTHON.split('.'))) or not (root / 'proc/self').is_dir() or not (root / 'run/systemd/system').is_dir():
         return False
     try:
         python = subprocess.run(['/usr/bin/python3', '-B', '-I', '-c',
                                  'import sys; sys.exit(0 if sys.version_info >= tuple(map(int, sys.argv[1].split("."))) else 1)', SOVAGRID_MIN_PYTHON],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-        if python.returncode != 0: return False
+        if python.returncode != 0:
+            return False
         version = subprocess.run(['/usr/bin/systemctl', 'show', '--property=Version', '--value'], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
         match = re.match(rb'([0-9]+)', version.stdout[:256])
@@ -299,25 +315,25 @@ def runtime_supported():
         return False
 
 
-def node(path):
+def node(path: 'str') -> 'os.stat_result | None':
     target = root / path.lstrip('/')
     try:
         return target.lstat()
     except FileNotFoundError:
         return None
 
-def present(path):
+def present(path: 'str') -> 'bool':
     return node(path) is not None
 
-def regular(path):
+def regular(path: 'str') -> 'bool':
     info = node(path)
     return info is not None and stat.S_ISREG(info.st_mode) and (root != Path('/') or info.st_uid == 0)
 
-def directory(path):
+def directory(path: 'str') -> 'bool':
     info = node(path)
     return info is not None and stat.S_ISDIR(info.st_mode) and (root != Path('/') or info.st_uid == 0)
 
-def result(kind):
+def result(kind: 'str') -> 'NoReturn':
     print('SG_STATUS_V1:' + kind, flush=True)
     raise SystemExit(0)
 

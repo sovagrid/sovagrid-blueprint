@@ -2,7 +2,10 @@
 # Copyright (C) 2026 Jigokuraku01
 """Read-only proof of the exact root-run Hub backup source and data layout."""
 
-SCRIPT = r'''
+SCRIPT = r'''from __future__ import annotations
+from collections.abc import Mapping
+from typing import Literal, cast, overload
+
 import hashlib, json, os, pathlib, pwd, re, stat, sys
 
 ROOT = pathlib.Path('/opt/sovagrid-src')
@@ -11,23 +14,29 @@ DATA_ROOT = pathlib.Path('/var/lib/sovagrid')
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 CACHE_NAME = re.compile(r'([A-Za-z0-9_]+)\.cpython-[0-9]{2,3}(?:\.opt-[0-9])?\.pyc\Z')
 
-def need(ok):
+def need(ok: object) -> None:
     if not ok:
         raise ValueError('SOURCE_UNVERIFIED')
 
-def unique(pairs):
+def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         need(key not in value)
         value[key] = item
     return value
 
-def directory(path, uid, gid, mode):
+def directory(path: pathlib.Path, uid: int, gid: int, mode: int) -> None:
     info = path.lstat()
     need(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and info.st_gid == gid and
          stat.S_IMODE(info.st_mode) == mode)
 
-def regular(path, uid, gid, modes, maximum, *, read=True):
+@overload
+def regular(path: pathlib.Path, uid: int, gid: int, modes: set[int], maximum: int, *, read: Literal[False]) -> None: ...
+
+@overload
+def regular(path: pathlib.Path, uid: int, gid: int, modes: set[int], maximum: int, *, read: Literal[True] = True) -> bytes: ...
+
+def regular(path: pathlib.Path, uid: int, gid: int, modes: set[int], maximum: int, *, read: bool=True) -> bytes | None:
     info = path.lstat()
     need(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_gid == gid and
          info.st_nlink == 1 and stat.S_IMODE(info.st_mode) in modes and
@@ -53,10 +62,10 @@ def regular(path, uid, gid, modes, maximum, *, read=True):
     finally:
         os.close(fd)
 
-def checked_component(manifest):
+def checked_component(manifest: Mapping[str, object]) -> None:
     prefix = 'sovagrid-hub/'
-    hashes = manifest['sha256']
-    expected = {}
+    hashes = cast(Mapping[str, object], manifest['sha256'])
+    expected: dict[str, str] = {}
     for key, digest in hashes.items():
         if not isinstance(key, str) or not key.startswith(prefix):
             continue
@@ -65,12 +74,12 @@ def checked_component(manifest):
         need(1 <= len(parts) <= 8 and all(part and part not in ('.', '..') for part in parts) and
              re.fullmatch(r'[A-Za-z0-9_.-]+', ''.join(parts)) is not None and
              isinstance(digest, str) and SHA.fullmatch(digest) is not None)
-        expected[relative] = digest
+        expected[relative] = cast(str, digest)
     need(8 <= len(expected) <= 256 and
          'sovagrid_hub/backup.py' in expected and
          'sovagrid_hub/amnezia_actions.py' in expected and
          'sovagrid_hub/service_actions.py' in expected)
-    seen = set()
+    seen: set[str] = set()
     stack = [(SOURCE, '')]
     directories = 0
     total = 0
@@ -106,7 +115,7 @@ def checked_component(manifest):
             need(total <= 16 * 1024**2)
     need(seen == set(expected))
 
-def check(expected, source_only=False):
+def check(expected: str, source_only: bool=False) -> dict[str, object]:
     need(os.geteuid() == 0 and SHA.fullmatch(expected) is not None)
     for path in (pathlib.Path('/opt'), ROOT):
         info = path.lstat()

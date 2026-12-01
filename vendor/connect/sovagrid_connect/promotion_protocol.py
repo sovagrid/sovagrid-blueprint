@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 import re
 import uuid
+from collections.abc import Iterable
 
 
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -22,8 +23,8 @@ _KEYS = frozenset({
 })
 
 
-def _object(pairs):
-    value = {}
+def _object(pairs: Iterable[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
     for key, item in pairs:
         if key in value:
             raise ValueError("Повторяющееся поле ответа сервера")

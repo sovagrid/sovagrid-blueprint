@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+from .platform_types import posix_identity
 from .core import ConnectionOptions
 from .installer import MAX_ARCHIVE_BYTES, ServerInstaller
 
@@ -69,11 +70,11 @@ class AutoUpdatePolicy:
         cls, options: ConnectionOptions, archive: Path, sha256: str,
         current_manifest: str, *, enabled: bool = False,
         window_start_utc: int = 0, window_end_utc: int = 24,
-    ) -> "AutoUpdatePolicy":
+    ) -> AutoUpdatePolicy:
         return cls(1, target_id(options), str(archive), sha256, current_manifest,
                    enabled, window_start_utc, window_end_utc).validated()
 
-    def validated(self) -> "AutoUpdatePolicy":
+    def validated(self) -> AutoUpdatePolicy:
         if type(self.format) is not int or self.format != 1:
             raise AutoUpdateError("Неподдерживаемый формат настройки обновлений")
         if (not isinstance(self.target_id, str) or not _DIGEST.fullmatch(self.target_id)
@@ -105,7 +106,7 @@ class AutoUpdatePolicy:
 def _private_file(info: os.stat_result) -> None:
     if not stat.S_ISREG(info.st_mode):
         raise AutoUpdateError("Настройка обновлений должна быть обычным файлом")
-    if os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+    if os.name != "nt" and (info.st_uid != posix_identity.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
         raise AutoUpdateError("Небезопасные права на настройку обновлений")
 
 
@@ -124,7 +125,7 @@ class AutoUpdatePolicyStore:
             raise AutoUpdateError("Не удалось открыть каталог автообновлений") from exc
         if not stat.S_ISDIR(info.st_mode):
             raise AutoUpdateError("Каталог автообновлений изменён")
-        if os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        if os.name != "nt" and (info.st_uid != posix_identity.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
             raise AutoUpdateError("Небезопасные права на каталог автообновлений")
 
     def _path(self, key: str) -> Path:

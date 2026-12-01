@@ -6,22 +6,25 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import IO, TYPE_CHECKING, Callable
+from http.client import HTTPMessage
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .ssh_route import (ConnectionOptions as ConnectionOptions, _host as _host, _port as _port,
                         _ssh_config as _ssh_config, _user as _user)
 
+if TYPE_CHECKING:
+    from .ssh_grant import SSHGrant
 
 class TunnelError(RuntimeError):
     """The requested tunnel could not be created or verified."""
@@ -48,7 +51,7 @@ _SSH_GRANT_OUTPUT_LIMIT = 513
 def _available_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+        return int(listener.getsockname()[1])
 
 
 def _require_free_port(port: int) -> None:
@@ -63,7 +66,7 @@ def _require_free_port(port: int) -> None:
 
 
 def _windows_short_path(path: str) -> str | None:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return None
     import ctypes
 
@@ -117,7 +120,7 @@ class Tunnel:
         *,
         batch_mode: bool = False,
         gui_prompts: bool = False,
-        popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+        popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
     ) -> None:
         if batch_mode and gui_prompts:
             raise ValueError("GUI prompts require BatchMode=no")
@@ -125,12 +128,12 @@ class Tunnel:
         self.batch_mode = batch_mode
         self.gui_prompts = gui_prompts
         self._popen = popen
-        self._process: subprocess.Popen | None = None
+        self._process: subprocess.Popen[bytes] | None = None
         self._directory: tempfile.TemporaryDirectory[str] | None = None
         self._ssh_log: str | None = None
         self._askpass_path: str | None = None
         self._bootstrap_lock = threading.Lock()
-        self._bootstrap_process: subprocess.Popen | None = None
+        self._bootstrap_process: subprocess.Popen[bytes] | None = None
         self.local_port: int | None = None
         self._panel_path = "/sovagrid/monitoring/"
 
@@ -170,7 +173,10 @@ class Tunnel:
     def _panel_ready(self) -> bool:
         assert self.local_port is not None
         class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, *_args, **_kwargs):
+            def redirect_request(
+                self, req: Request, fp: IO[bytes], code: int, msg: str,
+                headers: HTTPMessage, newurl: str,
+            ) -> None:
                 return None
 
         opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -185,6 +191,7 @@ class Tunnel:
             # New Hubs advertise the active route without requiring login.
             # A 503 means initialization is still in progress. Only a 404 is
             # the old-Hub signal that permits legacy path probing.
+            paths: tuple[str, ...]
             try:
                 with opener.open(base + "/api/v1/panel-location", timeout=0.6) as response:
                     if response.status != 200 or not response.headers.get("Content-Type", "").startswith("application/json"):
@@ -253,7 +260,7 @@ class Tunnel:
         marker = f"Local forwarding listening on 127.0.0.1 port {self.local_port}.".encode()
         return b"Authenticated to " in data and marker in data
 
-    def start(self, timeout: float = 120.0) -> "Tunnel":
+    def start(self, timeout: float = 120.0) -> Tunnel:
         if self._process is not None:
             raise TunnelError("Tunnel has already started")
         if timeout <= 0:
@@ -426,7 +433,7 @@ class Tunnel:
                 if self._bootstrap_process is process:
                     self._bootstrap_process = None
 
-    def request_ssh_grant(self, timeout: float = 40.0):
+    def request_ssh_grant(self, timeout: float = 40.0) -> SSHGrant:
         """Get a short-lived local Hub grant through the already verified SSH route.
 
         Docker Compose must run on the destination with root authority; the
@@ -542,7 +549,7 @@ class Tunnel:
             self._askpass_path = None
             self.local_port = None
 
-    def __enter__(self) -> "Tunnel":
+    def __enter__(self) -> Tunnel:
         return self.start()
 
     def __exit__(self, *_exc: object) -> None:

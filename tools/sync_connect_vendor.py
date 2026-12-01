@@ -26,10 +26,9 @@ VENDOR = ROOT / "vendor/connect"
 PACKAGE = VENDOR / "sovagrid_connect"
 LOCK = VENDOR / "SOURCE.json"
 UPSTREAM = "https://github.com/sovagrid/sovagrid-connect"
-UPSTREAM_COMMIT = "e392a512e900d6c2cffd730b8db4d9ca3603aea2"
-# Runtime-only Ubuntu closure for Agent enrollment and portable restore.
-# core.ssh_grant and enrollment_journal.keygen are used only by the desktop UI
-# and Windows branches; the server worker never invokes those paths.
+UPSTREAM_COMMIT = "63aae6f605d5d7652f0aa58a8a18dec51b29eda6"
+# Headless enrollment/restore closure, including its type contracts and the
+# optional key/grant helpers so every relative import has an exact source.
 SELECTED_FILES = frozenset("sovagrid_connect/" + name for name in (
     "__init__.py", "agent_enrollment.py", "agent_rpc.py", "askpass.py", "core.py",
     "enrollment_api.py", "enrollment_journal.py", "enrollment_protocol.py", "remote_feature_api.py",
@@ -38,6 +37,9 @@ SELECTED_FILES = frozenset("sovagrid_connect/" + name for name in (
     "host_backup_request.py", "host_backup_transfer.py", "hub_backup.py", "hub_backup_remote.py",
     "local_operations.py", "portable_restore.py", "promotion.py", "promotion_protocol.py",
     "promotion_remote.py", "release_feed_remote.py",
+    "enrollment_types.py", "enrollment_records.py", "public_web_types.py",
+    "windows_types.py", "remote_feature_types.py", "host_backup_types.py",
+    "portable_restore_types.py", "installer_transport.py", "ssh_grant.py", "keygen.py", "platform_types.py",
     "theme.py", "legal/LICENSE", "legal/ATTRIBUTION.md", "legal/NOTICE",
 ))
 _SAFE_PART = re.compile(r"[A-Za-z0-9_.-]+\Z")

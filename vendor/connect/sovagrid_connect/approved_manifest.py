@@ -10,8 +10,12 @@ before it reads state or changes the server.
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from .installer import InstallError
+
+if TYPE_CHECKING:
+    from .promotion import PromotionController
 
 
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -36,7 +40,7 @@ class ApprovedManifestSet:
         self.values = values
         self.selected: str | None = None
 
-    def resolve(self, transport) -> str | None:
+    def resolve(self, transport: PromotionController) -> str | None:
         if not self.values:
             return None
         if len(self.values) == 1:
@@ -56,6 +60,13 @@ class ApprovedManifestSet:
 
 
 class ApprovedManifestMixin:
+    transport: PromotionController
+
+    def _required_manifest(self) -> str:
+        manifest = self.approved_manifest_sha256
+        assert manifest is not None
+        return manifest
+
     @property
     def approved_manifest_sha256(self) -> str | None:
         return self._approved_manifests.resolve(self.transport)

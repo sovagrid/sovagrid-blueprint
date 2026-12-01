@@ -12,7 +12,9 @@ import re
 import secrets
 import stat
 import time
+from collections.abc import Iterable
 
+from .platform_types import posix_identity
 from .auto_update import target_id
 from .core import ConnectionOptions
 from .installer import InstallError
@@ -23,8 +25,8 @@ REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 MAX_BYTES = 512
 
 
-def _unique(pairs):
-    value = {}
+def _unique(pairs: Iterable[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
     for key, item in pairs:
         if key in value:
             raise ValueError("duplicate key")
@@ -41,7 +43,7 @@ class HostBackupRequest:
     created_at: int
     mode: str
 
-    def validated(self) -> "HostBackupRequest":
+    def validated(self) -> HostBackupRequest:
         if (type(self.format) is not int or self.format != 2 or
                 not isinstance(self.target_id, str) or SHA.fullmatch(self.target_id) is None or
                 not isinstance(self.request_id, str) or REQUEST.fullmatch(self.request_id) is None or
@@ -53,29 +55,23 @@ class HostBackupRequest:
 
     @classmethod
     def new(cls, options: ConnectionOptions, request_id: str,
-            manifest_sha256: str, *, mode: str = "online") -> "HostBackupRequest":
+            manifest_sha256: str, *, mode: str = "online") -> HostBackupRequest:
         return cls(2, target_id(options), request_id, manifest_sha256,
                    int(time.time()), mode).validated()
 
 
-class HostBackupRequestStore:
-    def __init__(self, directory: Path):
-        self.directory = directory
+class PrivateRequestDirectory:
+    """Owner-only filesystem boundary shared by independent request schemas."""
 
-    @staticmethod
-    def default() -> "HostBackupRequestStore":
-        if os.name == "nt":
-            base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        else:
-            base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-        return HostBackupRequestStore(base / "sovagrid-connect" / "host-backup-requests")
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
 
     def _directory(self, *, create: bool) -> None:
         if create:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = self.directory.lstat()
         if (not stat.S_ISDIR(info.st_mode) or
-                os.name != "nt" and (info.st_uid != os.getuid() or
+                os.name != "nt" and (info.st_uid != posix_identity.getuid() or
                                      stat.S_IMODE(info.st_mode) != 0o700)):
             raise InstallError("Каталог сохранённых запросов небезопасен")
 
@@ -87,9 +83,19 @@ class HostBackupRequestStore:
     @staticmethod
     def _file(info: os.stat_result) -> None:
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-                os.name != "nt" and (info.st_uid != os.getuid() or
+                os.name != "nt" and (info.st_uid != posix_identity.getuid() or
                                      stat.S_IMODE(info.st_mode) != 0o600)):
             raise InstallError("Сохранённый запрос полной копии имеет небезопасные права")
+
+
+class HostBackupRequestStore(PrivateRequestDirectory):
+    @staticmethod
+    def default() -> HostBackupRequestStore:
+        if os.name == "nt":
+            base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        else:
+            base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        return HostBackupRequestStore(base / "sovagrid-connect" / "host-backup-requests")
 
     def load(self, options: ConnectionOptions) -> HostBackupRequest | None:
         return self.load_by_key(target_id(options))

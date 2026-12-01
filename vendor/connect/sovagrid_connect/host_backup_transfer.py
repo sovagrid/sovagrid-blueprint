@@ -16,9 +16,13 @@ import shlex
 import stat
 import sys
 import threading
-from typing import Callable
+from typing import Callable, cast
 
+from .platform_types import posix_files
 from .installer import InstallError
+from .promotion import PromotionController
+from .host_backup_types import PortableReceipt
+from .windows_types import NativeLibrary
 from .release_feed_remote import SOURCE_PROOF
 
 
@@ -48,6 +52,7 @@ IMAGE_MANIFEST_FIELDS = frozenset((
 # artifact. No caller-supplied path reaches the server. Refusals go only to the
 # suppressed SSH stderr; stdout is exclusively the selected artifact stream.
 STREAM_SCRIPT = SOURCE_PROOF + r'''
+from typing import Callable
 fds = []
 try:
     need(len(sys.argv) == 6, 'ARGS')
@@ -88,7 +93,7 @@ try:
          before.st_nlink == 1 and
          (0 < before.st_size <= length if metadata else before.st_size == length),
          'UNSAFE_FILE')
-    fingerprint = lambda info: (info.st_dev, info.st_ino, info.st_mode,
+    fingerprint: Callable[[os.stat_result], tuple[int, ...]] = lambda info: (info.st_dev, info.st_ino, info.st_mode,
                                 info.st_uid, info.st_gid, info.st_nlink,
                                 info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     digest = hashlib.sha256()
@@ -122,7 +127,7 @@ def _write_all(fd: int, value: bytes) -> None:
         view = view[written:]
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict:
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         if key in value:
@@ -131,7 +136,7 @@ def _unique(pairs: list[tuple[str, object]]) -> dict:
     return value
 
 
-def _read_metadata(fd: int, size: int, digest: str, limit: int) -> dict:
+def _read_metadata(fd: int, size: int, digest: str, limit: int) -> dict[str, object]:
     before = os.fstat(fd)
     if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or
             before.st_size != size or not 0 < size <= limit):
@@ -158,8 +163,8 @@ def _read_metadata(fd: int, size: int, digest: str, limit: int) -> dict:
     return value
 
 
-def _check_metadata(kind: str, value: dict, archive: dict,
-                    image_bytes: int, receipt: dict) -> None:
+def _check_metadata(kind: str, value: dict[str, object], archive: dict[str, object],
+                    image_bytes: int, receipt: PortableReceipt) -> None:
     if kind == "host_manifest":
         expected = {**archive, "protocol": "sovagrid-host-backup-v1",
                     "sha256": receipt["host_archive_sha256"],
@@ -181,9 +186,10 @@ def _check_metadata(kind: str, value: dict, archive: dict,
                           datetime.fromisoformat(stamp).utcoffset() == timedelta(0))
         except ValueError:
             valid_time = False
+        files = value.get("files")
         valid = (set(value) == IMAGE_MANIFEST_FIELDS and valid_time and
                  type(value.get("bytes")) is int and
-                 type(value.get("files")) is int and 0 < value["files"] <= 20_000 and
+                 type(files) is int and 0 < files <= 20_000 and
                  all(value.get(name) == expected for name, expected in fixed.items()))
     else:
         raise InstallError("Неизвестный манифест переносимой копии")
@@ -191,7 +197,7 @@ def _check_metadata(kind: str, value: dict, archive: dict,
         raise InstallError("Манифест переносимой копии не соответствует квитанции")
 
 
-def _stream_remote(transport, kind: str, identity: str, manifest: str,
+def _stream_remote(transport: PromotionController, kind: str, identity: str, manifest: str,
                    expected_size: int, expected_sha256: str, output_fd: int,
                    progress: Callable[[str], None]) -> tuple[int, str]:
     metadata = kind in METADATA_LIMITS
@@ -264,6 +270,8 @@ def _stream_remote(transport, kind: str, identity: str, manifest: str,
 
 def _publish_exclusive(parent_fd: int, stage_name: str, final_name: str) -> None:
     """Rename a complete directory without replacing an existing destination."""
+    routine: str
+    flag: int
     if sys.platform == "darwin":
         routine, flag = "renameatx_np", 0x00000004  # RENAME_EXCL
     elif sys.platform.startswith("linux"):
@@ -291,7 +299,7 @@ def _open_destination(destination: Path) -> int:
         before = destination.lstat()
         if not stat.S_ISDIR(before.st_mode):
             raise InstallError("Выбранный путь не является обычным каталогом")
-        fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(destination, os.O_RDONLY | posix_files.O_DIRECTORY | posix_files.O_NOFOLLOW)
         after = os.fstat(fd)
         if (not stat.S_ISDIR(after.st_mode) or
                 (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)):
@@ -348,12 +356,15 @@ def _windows_destination(destination: Path) -> os.stat_result:
 def _windows_publish(stage: Path, final: Path) -> None:
     # MOVEFILE_WRITE_THROUGH without MOVEFILE_REPLACE_EXISTING. Both paths
     # share a parent, so Windows performs an exclusive same-volume rename.
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    library = cast(Callable[..., NativeLibrary], getattr(ctypes, "WinDLL"))
+    kernel = library("kernel32", use_last_error=True)
     kernel.MoveFileExW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p,
                                    ctypes.c_ulong)
     kernel.MoveFileExW.restype = ctypes.c_int
     if not kernel.MoveFileExW(str(stage), str(final), 0x8):
-        raise ctypes.WinError(ctypes.get_last_error())
+        error = cast(Callable[[int], OSError], getattr(ctypes, "WinError"))
+        get_last_error = cast(Callable[[], int], getattr(ctypes, "get_last_error"))
+        raise error(get_last_error())
 
 
 def _filenames(archive_id: str) -> tuple[str, ...]:
@@ -362,7 +373,7 @@ def _filenames(archive_id: str) -> tuple[str, ...]:
 
 
 def _parts(archive_id: str, archive_bytes: int, image_bytes: int,
-           receipt: dict) -> tuple[tuple[str, str, int, str], ...]:
+           receipt: PortableReceipt) -> tuple[tuple[str, str, int, str], ...]:
     return ((archive_id + ".manifest.json", "host_manifest",
              MAX_HOST_MANIFEST_BYTES, ZERO_DIGEST),
             (archive_id + ".tar.gz", "host", archive_bytes,
@@ -390,9 +401,9 @@ def _windows_cleanup(folder: Path, original: os.stat_result,
     folder.rmdir()
 
 
-def _export_windows(transport, destination: Path, *, archive_id: str,
-                    archive_bytes: int, image_bytes: int, receipt: dict,
-                    archive_record: dict,
+def _export_windows(transport: PromotionController, destination: Path, *, archive_id: str,
+                    archive_bytes: int, image_bytes: int, receipt: PortableReceipt,
+                    archive_record: dict[str, object],
                     raw_receipt: bytes, current_manifest_sha256: str,
                     progress: Callable[[str], None]) -> Path:
     try:
@@ -485,9 +496,9 @@ def _cleanup(parent_fd: int, stage_fd: int, name: str,
         pass
 
 
-def export_portable_files(transport, destination: Path, *, archive_id: str,
-                          archive_bytes: int, image_bytes: int, receipt: dict,
-                          archive_record: dict,
+def export_portable_files(transport: PromotionController, destination: Path, *, archive_id: str,
+                          archive_bytes: int, image_bytes: int, receipt: PortableReceipt,
+                          archive_record: dict[str, object],
                           current_manifest_sha256: str,
                           progress: Callable[[str], None]) -> Path:
     """Publish only a fully synced and hash-matched pair in a new private folder."""
@@ -530,12 +541,12 @@ def export_portable_files(transport, destination: Path, *, archive_id: str,
         _absent(parent_fd, final_name)
         os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
         created = True
-        stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY |
-                           os.O_NOFOLLOW, dir_fd=parent_fd)
+        stage_fd = os.open(stage_name, os.O_RDONLY | posix_files.O_DIRECTORY |
+                           posix_files.O_NOFOLLOW, dir_fd=parent_fd)
         info = os.fstat(stage_fd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != posix_files.getuid():
             raise InstallError("Временная папка переносимой копии изменилась")
-        os.fchmod(stage_fd, 0o700)
+        posix_files.fchmod(stage_fd, 0o700)
         if stat.S_IMODE(os.fstat(stage_fd).st_mode) != 0o700:
             raise InstallError("Не удалось защитить временную папку переносимой копии")
         for filename, kind, size, digest in _parts(
@@ -545,13 +556,13 @@ def export_portable_files(transport, destination: Path, *, archive_id: str,
                      "Передаём манифест переносимой копии…")
             fd = os.open(filename, (os.O_RDWR if kind in METADATA_LIMITS else os.O_WRONLY) |
                          os.O_CREAT | os.O_EXCL |
-                         os.O_NOFOLLOW | getattr(os, "O_BINARY", 0),
+                         posix_files.O_NOFOLLOW | getattr(os, "O_BINARY", 0),
                          0o600, dir_fd=stage_fd)
             try:
-                os.fchmod(fd, 0o600)
+                posix_files.fchmod(fd, 0o600)
                 info = os.fstat(fd)
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-                        info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                        info.st_uid != posix_files.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
                     raise InstallError("Не удалось защитить архив переносимой копии")
                 received, actual = _stream_remote(
                     transport, kind, archive_id, current_manifest_sha256,
@@ -562,13 +573,13 @@ def export_portable_files(transport, destination: Path, *, archive_id: str,
             finally:
                 os.close(fd)
         fd = os.open("receipt.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                     os.O_NOFOLLOW | getattr(os, "O_BINARY", 0),
+                     posix_files.O_NOFOLLOW | getattr(os, "O_BINARY", 0),
                      0o600, dir_fd=stage_fd)
         try:
-            os.fchmod(fd, 0o600)
+            posix_files.fchmod(fd, 0o600)
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-                    info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                    info.st_uid != posix_files.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
                 raise InstallError("Не удалось защитить квитанцию переносимой копии")
             _write_all(fd, raw_receipt)
             os.fsync(fd)
