@@ -61,6 +61,12 @@ class HubUninstallTest(unittest.TestCase):
         self.ledger = Mock()
         self.ledger.hub_state.return_value = {"enrollments": self.entries}
         self.routes = {SERVER_A: "first-profile", SERVER_B: "second-profile"}
+        empty_accounts = {"version": 1, "registry_sha256": None, "ownership": None,
+                          "users": [], "groups": [], "preserved": [], "removed_users": [],
+                          "removed_groups": [], "pending_user": None, "pending_group": None}
+        account_review = patch.object(hub.accounts, "review", return_value=empty_accounts)
+        account_review.start()
+        self.addCleanup(account_review.stop)
 
     def inventory(self):
         with closing(sqlite3.connect(self.database)) as database:

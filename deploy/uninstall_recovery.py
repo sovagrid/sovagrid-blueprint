@@ -24,6 +24,11 @@ if TYPE_CHECKING:
 else:
     import remote_update_worker as installed
 
+if TYPE_CHECKING:
+    from deploy import service_accounts as accounts
+else:
+    import service_accounts as accounts
+
 STATE = Path('/var/lib/.sovagrid-uninstall-recovery.json')
 MOUNTINFO = Path('/proc/self/mountinfo')
 
@@ -45,12 +50,16 @@ class RetainedEntry(PathEntry):
     destination: str
 
 
-class RecoveryState(TypedDict):
+class _RecoveryRequired(TypedDict):
     version: int
     external: object
     units: list[UnitEntry]
     roots: list[PathEntry]
     retained: list[RetainedEntry]
+
+
+class RecoveryState(_RecoveryRequired, total=False):
+    accounts: accounts.RemovalPlan
 
 
 class CommandExecutor(Protocol):
@@ -76,7 +85,8 @@ def digest(path: Path) -> str:
 
 
 def prepare(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Path],
-            backups: Path, external: object) -> RecoveryState:
+            backups: Path, external: object,
+            account_plan: accounts.RemovalPlan | None = None) -> RecoveryState:
     suffix = secrets.token_hex(12)
     moves = [(path, backups.parent.parent / f'sovagrid-workspaces-retained-{suffix}' / path.name)
              for path in retained]
@@ -86,18 +96,28 @@ def prepare(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Pat
              'units': [{**entry(path), 'sha256': digest(path)} for path in units],
              'roots': [entry(path) for path in roots],
              'retained': [{**entry(path), 'destination': str(destination)} for path, destination in moves]}
+    if account_plan is not None:
+        state['version'] = 2
+        state['accounts'] = account_plan
+    write_state(state, initial=True)
+    return state
+
+
+def write_state(state: RecoveryState, *, initial: bool = False) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix='.sovagrid-uninstall-', dir=STATE.parent)
     try:
         with os.fdopen(descriptor, 'wb') as stream:
             stream.write(json.dumps(state, sort_keys=True).encode())
             stream.flush()
             os.fsync(stream.fileno())
-        require(not os.path.lexists(STATE), 'Уже существует журнал удаления')
+        if initial:
+            require(not os.path.lexists(STATE), 'Уже существует журнал удаления')
+        else:
+            installed.public_path(str(STATE), private=True, limit=1024 * 1024)
         os.replace(temporary, STATE)
         sync_state_directory()
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return state
 
 
 def sync_state_directory() -> None:
@@ -111,10 +131,14 @@ def sync_state_directory() -> None:
 def read_state() -> RecoveryState:
     raw = installed.public_path(str(STATE), private=True, limit=1024 * 1024)
     state = json.loads(raw)
-    require(type(state) is dict and state.get('version') == 1 and
-            set(state) == {'version', 'external', 'units', 'roots', 'retained'},
-            'Неверный журнал удаления')
-    return cast(RecoveryState, state)
+    require(type(state) is dict and (
+        state.get('version') == 1 and set(state) == {'version', 'external', 'units', 'roots', 'retained'} or
+        state.get('version') == 2 and set(state) == {'version', 'external', 'units', 'roots', 'retained', 'accounts'}),
+        'Неверный журнал удаления')
+    result = cast(RecoveryState, state)
+    if result['version'] == 2:
+        result['accounts'] = accounts.parse_plan(result['accounts'])
+    return result
 
 
 @overload
@@ -145,6 +169,9 @@ def recheck_external(external: object) -> None:
 
 def complete(state: RecoveryState, execute: CommandExecutor) -> None:
     recheck_external(state['external'])
+    account_plan = state.get('accounts')
+    if account_plan is not None:
+        accounts.check(account_plan, stopped=True)
     units = []
     for record in state['units']:
         path = existing(record)
@@ -173,6 +200,8 @@ def complete(state: RecoveryState, execute: CommandExecutor) -> None:
                     stat.S_IMODE(directory.st_mode) == 0o700, 'Небезопасный каталог сохранения')
             origin.rename(destination)
         print(f'Данные сохранены в {destination}')
+    if account_plan is not None:
+        accounts.cleanup(account_plan, execute, lambda: write_state(state))
     for unit in units:
         unit.unlink()
     execute('systemctl', 'daemon-reload')
@@ -182,5 +211,7 @@ def complete(state: RecoveryState, execute: CommandExecutor) -> None:
         else:
             root.unlink()
     recheck_external(state['external'])
+    if account_plan is not None:
+        accounts.cleanup_registry(account_plan)
     STATE.unlink()
     sync_state_directory()

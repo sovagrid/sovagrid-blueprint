@@ -64,6 +64,11 @@ if TYPE_CHECKING:
 else:
     from web_agent_jobs import _vendor
 
+if TYPE_CHECKING:
+    from deploy import service_accounts as accounts
+else:
+    import service_accounts as accounts
+
 SOURCE = Path('/opt/sovagrid-src')
 DATA = Path('/var/lib/sovagrid')
 DB = DATA / 'hub/hub.sqlite'
@@ -402,8 +407,8 @@ def stop_local(units: Sequence[Path], containers: Sequence[str], network: str | 
 
 
 def remove_local(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Path] = (),
-                 *, external: object = None) -> None:
-    state = recovery.prepare(units, roots, retained, BACKUPS, external)
+                 *, external: object = None, account_plan: accounts.RemovalPlan | None = None) -> None:
+    state = recovery.prepare(units, roots, retained, BACKUPS, external, account_plan)
     recovery.complete(state, execute)
 
 
@@ -411,6 +416,8 @@ def resume_local(plan: bool) -> int:
     state = recovery.read_state()
     print('Hub уже остановлен. Осталось завершить удаление его локальных файлов.')
     print('Пути: ' + ', '.join(record['path'] for record in state['roots']))
+    if 'accounts' in state:
+        accounts.display(state['accounts'])
     if plan:
         return 0
     with (open('/dev/tty', encoding='utf-8') as reader,
@@ -427,6 +434,8 @@ def resume_local(plan: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', action='store_true', help='только проверить и показать список')
+    parser.add_argument('--remove-legacy-service-accounts', action='store_true',
+                        help='явно включить проверенные старые служебные аккаунты в список удаления')
     parser.add_argument('--route', action='append', default=[], metavar='SERVER_ID=SSH_PROFILE',
                         help='профиль OpenSSH с проверенными ключами и правами установки')
     args = parser.parse_args(argv)
@@ -455,16 +464,18 @@ def main(argv: list[str] | None = None) -> int:
             if shared:
                 stack.enter_context(installed.public_web_lock())
                 stack.enter_context(installed.service_setup_lock())
-            return uninstall(args.plan, routes, manifest_digest=manifest_digest if shared else None)
+            return uninstall(args.plan, routes, manifest_digest=manifest_digest if shared else None,
+                             remove_legacy_accounts=args.remove_legacy_service_accounts)
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError,
             UninstallError, enrollment.Refuse, installed.UpdateFailure, monitoring.MonitoringError,
             hub_only.promotion.PromotionError, hub_only.updates.Refused,
-            hub_only.updates.common.UpdateFailure, recovery.RecoveryError) as error:
+            hub_only.updates.common.UpdateFailure, recovery.RecoveryError, accounts.AccountError) as error:
         print(f'SovaGrid: {error}', file=sys.stderr)
         return 1
 
 
-def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None = None) -> int:
+def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None = None,
+              remove_legacy_accounts: bool = False) -> int:
     ledger = enrollment.Enrollment(executable=str(SOURCE / enrollment.SELF_NAME))
     manifest = json.loads((SOURCE / 'sovagrid-bundle.json').read_bytes())
     layout = hub_only.inspect(manifest, manifest_digest) if manifest_digest is not None else None
@@ -478,7 +489,10 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
         return runtime_roots(layout, keep_routing=routing is not None, vpn_programs=programs)
 
     roots = planned_roots()
-    retained = layout.retained_paths if layout is not None else ()
+    account_plan = accounts.review(shared_agent=layout is not None and layout.external is not None,
+                                   remove_legacy=remove_legacy_accounts)
+    retained = tuple(dict.fromkeys([*(layout.retained_paths if layout is not None else ()),
+                                   *accounts.retained_paths(account_plan)]))
     identities = root_identities([*roots, *retained])
     units = reviewed_units(manifest, layout)
     containers = reviewed_containers([*roots, *retained])
@@ -504,6 +518,7 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
     need(routes.keys() <= needed, 'Профиль задан для неизвестного или чужого сервера')
     mode = 'Hub-only' if layout is not None else 'Hub'
     print(f'{mode}: служб {len(units)}, контейнеров {len(containers)}, удалённых Agent {len(agents)}.')
+    accounts.display(account_plan)
     print('Удаляемые службы: ' + (', '.join(path.name for path in units) or 'нет'))
     print('Удаляемые пути: ' + ', '.join(map(str, roots)))
     print(f'Копии из {BACKUPS} будут перенесены в отдельный каталог рядом. '
@@ -533,6 +548,7 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
     # Keep writes out of the Hub between revalidating the roster and stopping
     # the backend. Existing database files remain in place if any target fails.
     def check_local(database: sqlite3.Connection) -> None:
+        accounts.check(account_plan)
         if layout is not None:
             layout_matches = hub_only.inspect(manifest, cast(str, manifest_digest)) == layout
         else:
@@ -561,9 +577,9 @@ def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None
     if layout is not None:
         layout.recheck_external()
     if layout is None:
-        remove_local(units, roots, retained)
+        remove_local(units, roots, retained, account_plan=account_plan)
     else:
-        remove_local(units, roots, retained, external=layout.external)
+        remove_local(units, roots, retained, external=layout.external, account_plan=account_plan)
     if layout is not None:
         layout.recheck_external()
     print('Hub и управляемые Agent удалены. Пользовательские файлы и резервные копии сохранены.')
