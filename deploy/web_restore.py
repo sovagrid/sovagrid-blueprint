@@ -9,7 +9,21 @@ temporary pinned transport; journals contain public pins and operation state.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Iterable, Iterator
+
+if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+    from typing_extensions import Unpack
+    from deploy.portable_restore_types import ArtifactMeta, PendingChunk
+    from deploy.web_agent_types import CredentialLike, TransportFactory
+    from deploy.web_agent_target_ssh import PinnedTargetSSH
+    from deploy.web_restore_types import (ControlArguments, ControlRequest, ImportState, ImportStatus, JobList,
+        JobState, JobStatus, PublicTarget, RouteEndpoint, RouteRecord, SourceSelection, TargetPreview)
+    from sovagrid_connect.core import ConnectionOptions
+    from sovagrid_connect.portable_restore import PortableRestoreController
+    from sovagrid_connect.portable_restore_types import RestoreRecord, RestoreRequest
+
 
 from contextlib import contextmanager, nullcontext
 import fcntl
@@ -40,7 +54,7 @@ MAX_STATE = 2 * 1024**2
 
 
 class RestoreError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
 
@@ -50,68 +64,69 @@ def need(value: object, code: str = 'INVALID_INPUT') -> None:
         raise RestoreError(code)
 
 
-def canonical(value):
+def canonical(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"),
                        allow_nan=False) + "\n").encode("ascii")
 
 
-def digest(value):
+def digest(value: object) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-def unique(pairs):
-    result = {}
+def unique(pairs: Iterable[tuple[str, object]]) -> dict[str, object]:
+    # JSON object hook; nested values are validated at each journal boundary.
+    result: dict[str, object] = {}
     for key, value in pairs:
         need(key not in result)
         result[key] = value
     return result
 
 
-def object_json(raw):
+def object_json(raw: bytes) -> dict[str, Any]:
     try:
         value = json.loads(raw, object_pairs_hook=unique,
                            parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
     except (ValueError, UnicodeError, TypeError):
         raise RestoreError("INVALID_INPUT") from None
     need(type(value) is dict)
-    return value
+    return cast("dict[str, Any]", value)
 
 
-def identity(value):
+def identity(value: object) -> str:
     need(isinstance(value, str) and ID.fullmatch(value), "INVALID_OPERATION")
-    return value
+    return cast(str, value)
 
 
-def artifacts(value):
+def artifacts(value: Any) -> dict[str, ArtifactMeta]:
     need(type(value) is dict and set(value) == set(ORDER))
     for part, meta in value.items():
         need(type(meta) is dict and set(meta) == {"bytes", "sha256"} and
              type(meta["bytes"]) is int and 0 < meta["bytes"] <= LIMITS[part] and
              isinstance(meta["sha256"], str) and SHA.fullmatch(meta["sha256"]))
     need(sum(item["bytes"] for item in value.values()) <= 16 * 1024**3)
-    return value
+    return cast("dict[str, ArtifactMeta]", value)
 
 
-def route(options, fingerprint, credential):
-    value = {"host": options.host, "port": options.port, "username": options.user,
+def route(options: ConnectionOptions, fingerprint: str, credential: CredentialLike) -> RouteRecord:
+    value: RouteRecord = {"host": options.host, "port": options.port, "username": options.user,
              "fingerprint": fingerprint}
     jump = getattr(credential, "jump", None)
     if jump is not None:
-        value["jump"] = {key: jump[key] for key in ("host", "port", "username", "fingerprint")}
+        value["jump"] = cast("RouteEndpoint", {key: jump[key] for key in ("host", "port", "username", "fingerprint")})
     return value
 
 
-def proof(info):
+def proof(info: os.stat_result) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
 class PrivateStore:
-    def __init__(self, root=BASE, uid=0, gid=0):
+    def __init__(self, root: Path | str = BASE, uid: int = 0, gid: int = 0) -> None:
         self.root, self.uid, self.gid = Path(root), uid, gid
         self.thread_guard = threading.Lock()
-        self.thread_locks = {}
+        self.thread_locks: dict[str, threading.Lock] = {}
 
-    def directory(self, path, create=False):
+    def directory(self, path: Path, create: bool = False) -> Path:
         created = False
         if create:
             try:
@@ -133,7 +148,7 @@ class PrivateStore:
                 os.close(parent_fd)
         return path
 
-    def prepare(self):
+    def prepare(self) -> None:
         parent = self.root.parent.lstat()
         need(stat.S_ISDIR(parent.st_mode) and parent.st_uid == self.uid and not parent.st_mode & 0o022,
              "UNSAFE_STATE")
@@ -141,13 +156,13 @@ class PrivateStore:
         for name in ("imports", "operations"):
             self.directory(self.root / name, True)
 
-    def folder(self, kind, value, create=False):
+    def folder(self, kind: str, value: str, create: bool = False) -> Path:
         identity(value)
         need(kind in ("imports", "operations"))
         self.prepare()
         return self.directory(self.root / kind / value, create)
 
-    def file(self, path, limit=MAX_STATE):
+    def file(self, path: Path, limit: int = MAX_STATE) -> bytes:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(fd)
@@ -164,10 +179,10 @@ class PrivateStore:
         finally:
             os.close(fd)
 
-    def read(self, folder, name="state.json"):
+    def read(self, folder: Path, name: str = "state.json") -> dict[str, Any]:
         return object_json(self.file(folder / name))
 
-    def write(self, folder, value, name="state.json"):
+    def write(self, folder: Path, value: object, name: str = "state.json") -> None:
         self.directory(folder)
         raw = canonical(value)
         need(len(raw) <= MAX_STATE, "ARCHIVE_FULL")
@@ -191,7 +206,7 @@ class PrivateStore:
             temporary.unlink(missing_ok=True)
 
     @contextmanager
-    def lock(self, folder):
+    def lock(self, folder: Path) -> Iterator[None]:
         with self.thread_guard:
             local = self.thread_locks.setdefault(str(folder), threading.Lock())
         need(local.acquire(blocking=False), "BUSY")
@@ -217,17 +232,17 @@ class PrivateStore:
             local.release()
 
 
-def names(archive):
+def names(archive: str) -> dict[str, str]:
     return {"host_manifest": archive + ".manifest.json", "host": archive + ".tar.gz",
             "images_manifest": "manifest.json", "images": "images.tar", "receipt": "receipt.json"}
 
 
 class BrowserImports:
-    def __init__(self, store, spool=None):
+    def __init__(self, store: PrivateStore, spool: PrivateStore | None = None) -> None:
         self.store = store
         self.spool = spool or PrivateStore(SPOOL, store.uid, store.gid)
 
-    def _data(self, state):
+    def _data(self, state: ImportState) -> Path:
         self.spool.prepare()
         path = self.spool.root / "imports" / state["source_id"]
         if not os.path.lexists(path):
@@ -239,7 +254,7 @@ class BrowserImports:
             self.store.write(self.store.folder("imports", state["source_id"]), state)
         return self.spool.folder("imports", state["source_id"])
 
-    def _state(self, folder):
+    def _state(self, folder: Path) -> ImportState:
         state = self.store.read(folder)
         need(set(state) == {"protocol", "source_id", "archive_id", "artifacts", "files", "chunks", "pending"} and
              state["protocol"] == PROTOCOL and state["source_id"] == folder.name and
@@ -248,9 +263,9 @@ class BrowserImports:
         need(type(state["files"]) is dict and set(state["files"]) == set(ORDER) and
              type(state["chunks"]) is list and len(state["chunks"]) <= 8192 and
              (state["pending"] is None or type(state["pending"]) is dict), "UNSAFE_STATE")
-        return state
+        return cast("ImportState", state)
 
-    def status_value(self, state):
+    def status_value(self, state: ImportState) -> ImportStatus:
         return {"protocol": PROTOCOL, "source_id": state["source_id"], "archive_id": state["archive_id"],
                 "max_chunk_bytes": CHUNK, "pending_chunk": state["pending"],
                 "complete": all(v["received"] == state["artifacts"][k]["bytes"] for k, v in state["files"].items()),
@@ -258,7 +273,7 @@ class BrowserImports:
                     "complete": state["files"][kind]["received"] == meta["bytes"]}
                     for kind, meta in state["artifacts"].items()}}
 
-    def init(self, payload):
+    def init(self, payload: Any) -> ImportStatus:
         need(type(payload) is dict and set(payload) == {"source_id", "archive_id", "artifacts"})
         source, archive = identity(payload["source_id"]), identity(payload["archive_id"])
         artifacts(payload["artifacts"])
@@ -285,26 +300,27 @@ class BrowserImports:
             self._data(state)
             return self.status_value(state)
 
-    def status(self, source):
-        folder = self.store.folder("imports", source)
+    def status(self, source: object) -> ImportStatus:
+        folder = self.store.folder("imports", identity(source))
         with self.store.lock(folder):
             state = self._state(folder)
             self._data(state)
             return self.status_value(state)
 
-    def receive(self, payload, raw):
+    def receive(self, payload: Any, raw: bytes | None) -> ImportStatus:
         need(type(payload) is dict and set(payload) == {"source_id", "part", "offset", "length", "sha256"})
         source = identity(payload["source_id"])
         part, offset, length, sha = (payload[k] for k in ("part", "offset", "length", "sha256"))
         need(part in ORDER and type(offset) is int and offset >= 0 and type(length) is int and
              0 < length <= CHUNK and isinstance(sha, str) and SHA.fullmatch(sha) and
              isinstance(raw, bytes) and len(raw) == length and hashlib.sha256(raw).hexdigest() == sha)
+        raw = cast(bytes, raw)
         folder = self.store.folder("imports", source)
         with self.store.lock(folder):
             state = self._state(folder)
             data_folder = self._data(state)
             meta, file = state["artifacts"][part], state["files"][part]
-            chunk = {key: payload[key] for key in ("part", "offset", "length", "sha256")}
+            chunk = cast("PendingChunk", {key: payload[key] for key in ("part", "offset", "length", "sha256")})
             need(offset + length <= meta["bytes"], "INVALID_OFFSET")
             path = data_folder / names(state["archive_id"])[part]
             if offset < file["received"]:
@@ -370,7 +386,7 @@ class BrowserImports:
                 if fd is not None:
                     os.close(fd)
 
-    def paths(self, source):
+    def paths(self, source: str) -> tuple[str, dict[str, ArtifactMeta], dict[str, Path]]:
         folder = self.store.folder("imports", source)
         with self.store.lock(folder):
             state = self._state(folder)
@@ -378,7 +394,7 @@ class BrowserImports:
             need(self.status_value(state)["complete"] and state["pending"] is None, "SOURCE_INCOMPLETE")
             return state["archive_id"], state["artifacts"], {k: data_folder / v for k, v in names(state["archive_id"]).items()}
 
-    def delete(self, source):
+    def delete(self, source: str) -> dict[str, object]:
         folder = self.store.folder("imports", identity(source))
         with self.store.lock(folder):
             state = self._state(folder)
@@ -403,33 +419,33 @@ class BrowserImports:
 
 
 class RecordAdapter:
-    def __init__(self, record):
+    def __init__(self, record: RestoreRecord) -> None:
         self.record = record
 
-    def save(self, value):
+    def save(self, value: RestoreRecord) -> None:
         need(value == self.record, "SOURCE_CHANGED")
 
 
-def safe_target(value):
+def safe_target(value: Any) -> PublicTarget:
     need(type(value) is dict and value.get("protocol") == TARGET and
          type(value.get("ok")) is bool and value["ok"], "TARGET_UNAVAILABLE")
     fields = ("protocol", "operation_id", "archive_id", "request_sha256", "registered", "phase",
               "backend_supported", "target_ready", "apply_available", "blockers", "apply_review_sha256",
               "worker_active", "retry_available", "retry_in_progress", "terminal_sha256", "error")
-    result = {key: value[key] for key in fields if key in value}
+    result = cast("PublicTarget", {key: value[key] for key in fields if key in value})
     need(isinstance(result.get("phase"), str) and re.fullmatch(r"[a-z_]{1,48}", result["phase"]) and
          (result.get("error") is None or isinstance(result["error"], str) and ERROR.fullmatch(result["error"])),
          "TARGET_UNAVAILABLE")
     preview = value.get("preview")
     if type(preview) is dict:
-        result["preview"] = {key: preview[key] for key in
-            ("target_free_bytes", "required_free_bytes", "target_empty", "policy") if key in preview}
+        result["preview"] = cast("TargetPreview", {key: preview[key] for key in
+            ("target_free_bytes", "required_free_bytes", "target_empty", "policy") if key in preview})
         need(all(type(preview[key]) is int and 0 <= preview[key] <= 2**53 - 1
                  for key in ("target_free_bytes", "required_free_bytes") if key in preview) and
              ("target_empty" not in preview or type(preview["target_empty"]) is bool), "TARGET_UNAVAILABLE")
         if "policy" in preview:
             policy = preview["policy"]
-            public_policy = {"queued_jobs": "cancel", "telegram_confirmations": "cancel",
+            public_policy: dict[str, str | bool] = {"queued_jobs": "cancel", "telegram_confirmations": "cancel",
                              "vpn": "restore_configuration_down", "public_address_override": False}
             # The target binds its full-layout/v2 policy into the apply review.
             # Validate that whole contract before exposing the public subset.
@@ -442,8 +458,11 @@ def safe_target(value):
 
 
 class WebRestoreJobs:
-    def __init__(self, bundle_path, bundle_sha256, *, store=None, transport_factory=None,
-                 source_resolver=None, spool=None, source_guard=nullcontext):
+    def __init__(self, bundle_path: Path | str, bundle_sha256: str, *, store: PrivateStore | None = None,
+                 transport_factory: TransportFactory | None = None,
+                 source_resolver: Callable[[str], tuple[str, dict[str, ArtifactMeta], dict[str, Path]]] | None = None,
+                 spool: PrivateStore | None = None,
+                 source_guard: Callable[[], AbstractContextManager[object]] = nullcontext) -> None:
         self.bundle = Path(bundle_path)
         need(SHA.fullmatch(bundle_sha256), "SOURCE_UNTRUSTED")
         self.bundle_sha = bundle_sha256
@@ -459,17 +478,22 @@ class WebRestoreJobs:
                 from web_agent_target_ssh import PinnedTargetSSH
             transport_factory = PinnedTargetSSH
         self.transport_factory = transport_factory
-        self.workers = {}
+        self.workers: dict[str, bool] = {}
         self.guard = threading.Lock()
 
-    def _runner_manifest(self):
+    def _runner_manifest(self) -> str:
         import tarfile
         with tarfile.open(self.bundle, "r:gz") as archive:
-            raw = archive.extractfile("sovagrid-bundle.json").read(512 * 1024 + 1)
+            # A missing member used to fail on read; preserve rejection while
+            # keeping the trust boundary explicit.
+            reader = archive.extractfile("sovagrid-bundle.json")
+            if reader is None:
+                raise RestoreError("SOURCE_UNTRUSTED")
+            raw = reader.read(512 * 1024 + 1)
         need(len(raw) <= 512 * 1024, "SOURCE_UNTRUSTED")
         return hashlib.sha256(raw).hexdigest()
 
-    def _backup_source(self, request):
+    def _backup_source(self, request: str) -> tuple[str, dict[str, ArtifactMeta], dict[str, Path]]:
         identity(request)
         result = subprocess.run(["/usr/bin/python3", "-B", "-I",
             str(Path(__file__).with_name("host_backup_orchestrator.py")), "portable-status", request],
@@ -495,25 +519,25 @@ class WebRestoreJobs:
                  0 < info.st_size <= LIMITS[part], "SOURCE_UNAVAILABLE")
             sha = receipt.get("host_archive_sha256" if part == "host" else "images_sha256") if part in ("host", "images") else hashlib.sha256(self.store.file(path, LIMITS[part])).hexdigest()
             metadata[part] = {"bytes": info.st_size, "sha256": sha}
-        artifacts(metadata)
-        return archive, metadata, paths
+        return archive, artifacts(metadata), paths
 
-    def _source(self, source):
+    def _source(self, source: object) -> tuple[str, dict[str, ArtifactMeta], dict[str, Path]]:
         need(type(source) is dict and set(source) == {"kind", "id"} and source["kind"] in ("backup", "upload"))
-        return self.imports.paths(identity(source["id"])) if source["kind"] == "upload" else self.source_resolver(identity(source["id"]))
+        selected = cast("SourceSelection", source)
+        return self.imports.paths(identity(selected["id"])) if selected["kind"] == "upload" else self.source_resolver(identity(selected["id"]))
 
-    def _state(self, operation):
+    def _state(self, operation: str) -> tuple[Path, JobState]:
         folder = self.store.folder("operations", operation)
         state = self.store.read(folder)
         need(state.get("protocol") == PROTOCOL and state.get("operation_id") == operation and
              type(state.get("route")) is dict and type(state.get("record")) is dict, "UNSAFE_STATE")
-        return folder, state
+        return folder, cast("JobState", state)
 
-    def public(self, state, *, active=None):
+    def public(self, state: JobState, *, active: bool | None = None) -> JobStatus:
         if active is None:
             with self.guard:
                 active = state["operation_id"] in self.workers
-        reply = {"protocol": PROTOCOL, "operation_id": state["operation_id"], "source": state["source"],
+        reply: JobStatus = {"protocol": PROTOCOL, "operation_id": state["operation_id"], "source": state["source"],
                  "created_at": state["record"]["created_at"],
                  "archive_id": state["record"]["request"]["archive_id"], "route": state["route"],
                  "phase": state["phase"], "worker_active": active, "progress": state["progress"],
@@ -524,11 +548,11 @@ class WebRestoreJobs:
             reply["phase"] = "resume_required"
         return reply
 
-    def status(self, operation):
+    def status(self, operation: object) -> JobStatus:
         _folder, state = self._state(identity(operation))
         return self.public(state)
 
-    def list(self):
+    def list(self) -> JobList:
         self.store.prepare()
         values = list((self.store.root / "operations").iterdir())
         need(len(values) <= 128, "ARCHIVE_FULL")
@@ -541,25 +565,26 @@ class WebRestoreJobs:
             item["target"], item["progress"] = None, ""
         return {"protocol": PROTOCOL, "operations": results[:8]}
 
-    def _transport(self, options, fingerprint, credential):
+    def _transport(self, options: ConnectionOptions, fingerprint: str, credential: CredentialLike) -> PinnedTargetSSH:
         return self.transport_factory(host=options.host, port=options.port, username=options.user,
             fingerprint=fingerprint, method=credential.method, password=credential.password,
             private_key=credential.private_key, passphrase=credential.passphrase,
             jump=getattr(credential, "jump", None),
             target_host_key_blob=getattr(credential, "target_host_key_blob", ""))
 
-    def _controller(self, transport, state, paths, progress):
+    def _controller(self, transport: PinnedTargetSSH, state: JobState, paths: dict[str, Path],
+                    progress: Callable[[str], None]) -> PortableRestoreController:
         from sovagrid_connect.portable_restore import PortableArtifacts
         return transport.restore_controller(approved_archive_sha256=state["record"]["request"]["runner_archive_sha256"],
             record_target_id=state["record"]["target_id"], store=RecordAdapter(state["record"]),
             artifacts_factory=lambda directory, **kwargs: PortableArtifacts(directory, source_paths=paths, **kwargs),
             progress=progress)
 
-    def delete_import(self, source):
+    def delete_import(self, source: str) -> dict[str, object]:
         with self.admission:
             return self._delete_import(source)
 
-    def _delete_import(self, source):
+    def _delete_import(self, source: str) -> dict[str, object]:
         identity(source)
         self.store.prepare()
         with self.guard:
@@ -574,30 +599,33 @@ class WebRestoreJobs:
                     need(path.name not in self.workers, "BUSY")
         return self.imports.delete(source)
 
-    def prepare(self, operation, source, *, options, fingerprint, credential, authorize):
+    def prepare(self, operation: str, source: object, *, options: ConnectionOptions,
+                fingerprint: str, credential: CredentialLike, authorize: Callable[[], None]) -> JobStatus:
         # Serialize source selection/publication against explicit cache removal;
         # background transfer releases this lock after its worker is reserved.
         with self.admission:
             return self._prepare(operation, source, options=options, fingerprint=fingerprint,
                                  credential=credential, authorize=authorize)
 
-    def _prepare(self, operation, source, *, options, fingerprint, credential, authorize):
+    def _prepare(self, operation: str, source: object, *, options: ConnectionOptions,
+                 fingerprint: str, credential: CredentialLike, authorize: Callable[[], None]) -> JobStatus:
         operation = identity(operation)
         selected = route(options, fingerprint, credential)
         self.store.prepare()
         root = self.store.root / "operations"
         need((root / operation).exists() or len(list(root.iterdir())) < 128, "ARCHIVE_FULL")
         archive, metadata, paths = self._source(source)
+        source = cast("SourceSelection", source)
         folder = self.store.folder("operations", operation, True)
         with self.store.lock(folder):
             if (folder / "state.json").exists():
-                state = self.store.read(folder)
+                state = cast("JobState", self.store.read(folder))
                 need(state["route"] == selected and state["source"] == source and
                      state["record"]["request"]["artifacts"] == metadata and
                      state["record"]["request"]["archive_id"] == archive, "TARGET_CHANGED")
                 need(state["control"] is None, "RESUME_REQUIRED")
             else:
-                request = {"protocol": TARGET, "operation_id": operation, "archive_id": archive,
+                request: RestoreRequest = {"protocol": TARGET, "operation_id": operation, "archive_id": archive,
                            "runner_manifest_sha256": self._runner_manifest(), "runner_archive_sha256": self.bundle_sha,
                            "artifacts": metadata}
                 need(set(p.name for p in folder.iterdir()) == {".lock"}, "UNSAFE_STATE")
@@ -613,15 +641,15 @@ class WebRestoreJobs:
             transport = self._transport(options, fingerprint, credential)
             self.workers[operation] = True
 
-        def worker():
-            controller = None
+        def worker() -> None:
+            controller: PortableRestoreController | None = None
             try:
                 authorize()
                 with self.source_guard(), transport:
-                    def progress(message):
+                    def progress(message: str) -> None:
                         authorize()
                         with self.store.lock(folder):
-                            current = self.store.read(folder)
+                            current = cast("JobState", self.store.read(folder))
                             current["progress"] = message[:256]
                             self.store.write(folder, current)
                     authorize()
@@ -629,8 +657,8 @@ class WebRestoreJobs:
                     _record, result = controller.prepare(folder, Path(state["record"]["runner_path"]), record=state["record"])
                     authorize()
                     with self.store.lock(folder):
-                        current = self.store.read(folder)
-                        current.update(phase="review", target=safe_target(result), progress="План готов", error=None)
+                        current = cast("JobState", self.store.read(folder))
+                        current.update({"phase": "review", "target": safe_target(result), "progress": "План готов", "error": None})
                         self.store.write(folder, current)
             except BaseException as error:
                 code = getattr(error, "code", None)
@@ -638,8 +666,8 @@ class WebRestoreJobs:
                     code = "RESTORE_PREPARE_FAILED"
                 try:
                     with self.store.lock(folder):
-                        current = self.store.read(folder)
-                        current.update(phase="resume_required", error=code, progress="Подготовка остановлена; её можно продолжить")
+                        current = cast("JobState", self.store.read(folder))
+                        current.update({"phase": "resume_required", "error": code, "progress": "Подготовка остановлена; её можно продолжить"})
                         self.store.write(folder, current)
                 except (OSError, RestoreError):
                     pass
@@ -652,7 +680,7 @@ class WebRestoreJobs:
         threading.Thread(target=worker, daemon=True, name="sovagrid-web-restore-prepare").start()
         return self.status(operation)
 
-    def control(self, operation, action, **kwargs):
+    def control(self, operation: str, action: str, **kwargs: Unpack[ControlArguments]) -> JobStatus:
         identity(operation)
         with self.guard:
             need(operation not in self.workers, "BUSY")
@@ -663,17 +691,18 @@ class WebRestoreJobs:
             with self.guard:
                 self.workers.pop(operation, None)
 
-    def _control(self, operation, action, *, options, fingerprint, credential, authorize,
-                expected_revision=None, apply_review_sha256=None, terminal_sha256=None):
+    def _control(self, operation: str, action: str, *, options: ConnectionOptions, fingerprint: str,
+                 credential: CredentialLike, authorize: Callable[[], None], expected_revision: object = None,
+                 apply_review_sha256: object = None, terminal_sha256: object = None) -> JobStatus:
         need(action in ("inspect", "preview", "start", "recover", "retry"))
         folder, state = self._state(identity(operation))
         need(route(options, fingerprint, credential) == state["route"], "TARGET_CHANGED")
         # Status/recovery use the independently retained target runner and its
         # immutable request. They remain available after a local cache is gone.
-        paths = {}
-        requested = {"action": action, "apply_review_sha256": apply_review_sha256, "terminal_sha256": terminal_sha256}
+        paths: dict[str, Path] = {}
+        requested: ControlRequest = {"action": action, "apply_review_sha256": apply_review_sha256, "terminal_sha256": terminal_sha256}
         with self.store.lock(folder):
-            state = self.store.read(folder)
+            state = cast("JobState", self.store.read(folder))
             duplicate = action == "start" and state["control"] == requested
             if action in ("start", "recover", "retry") and not duplicate:
                 need(isinstance(expected_revision, str) and SHA.fullmatch(expected_revision) and
@@ -695,14 +724,14 @@ class WebRestoreJobs:
             with self._transport(options, fingerprint, credential) as transport:
                 controller = self._controller(transport, state, paths, lambda _message: authorize())
                 selected_action = "operation-status" if action == "inspect" or duplicate else action
-                arguments = ({"apply_review_sha256": apply_review_sha256} if selected_action == "start" else
-                             {"terminal_sha256": terminal_sha256} if selected_action == "retry" else {})
+                arguments = ({"apply_review_sha256": cast(str, apply_review_sha256)} if selected_action == "start" else
+                             {"terminal_sha256": cast(str, terminal_sha256)} if selected_action == "retry" else {})
                 authorize()
                 result = controller.action(state["record"], selected_action, **arguments)
                 authorize()
                 with self.store.lock(folder):
-                    current = self.store.read(folder)
-                    current.update(phase=result["phase"], target=safe_target(result), progress="Состояние получено", error=None)
+                    current = cast("JobState", self.store.read(folder))
+                    current.update({"phase": result["phase"], "target": safe_target(result), "progress": "Состояние получено", "error": None})
                     if action in ("inspect", "preview"):
                         current["control"] = None
                     self.store.write(folder, current)

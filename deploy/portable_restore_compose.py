@@ -22,9 +22,18 @@ import socket
 import ssl
 import subprocess
 import time
-from types import SimpleNamespace
-from typing import Any
 import urllib.request
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, TypedDict, cast
+
+if TYPE_CHECKING:
+    from deploy.portable_restore_apply import Images
+    from deploy.portable_restore_types import ContainerRecord, Proof, ResourcePlan, Step
+
+
+class CaptureInput(TypedDict, total=False):
+    stdin: int
+    input: bytes
 
 
 LABEL = "org.sovagrid.restore"
@@ -33,7 +42,7 @@ DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 CONTAINER = re.compile(r"[0-9a-f]{64}\Z")
 
 
-def override(plan: dict) -> bytes:
+def override(plan: ResourcePlan) -> bytes:
     labels = {LABEL: plan["id"], REVIEW_LABEL: plan["bindings"]["apply_review_sha256"]}
     return (json.dumps({"services": {service: {"labels": labels} for service in plan["compose_services"]},
                         "networks": {"private": {"labels": labels}}}, sort_keys=True,
@@ -41,25 +50,25 @@ def override(plan: dict) -> bytes:
 
 
 class Compose:
-    def __init__(self, restore: Any, core: Any, plan: dict, overlay: Path, *, image_adapter=None):
+    def __init__(self, restore: Any, core: Any, plan: ResourcePlan, overlay: Path, *, image_adapter: Images | None = None) -> None:
         self.restore, self.core, self.plan, self.overlay = restore, core, plan, overlay
         self.labels = {LABEL: plan["id"], REVIEW_LABEL: plan["bindings"]["apply_review_sha256"]}
         self.services = plan["compose_services"]
         self.images = plan["images"]
-        self.image_adapter = image_adapter or core.Images(SimpleNamespace(
+        self.image_adapter: Images = image_adapter or core.Images(SimpleNamespace(
             images={"exported_configs": {name: value["config"] for name, value in self.images.items()},
                     "rootfs_sha256": {name: value["rootfs_sha256"] for name, value in self.images.items()}},
             platforms={name: value["platform"] for name, value in self.images.items()},
             runtime_ids={name: value["runtime_ids"] for name, value in self.images.items()}))
 
     @staticmethod
-    def _environment():
+    def _environment() -> dict[str, str]:
         return {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
                 "SOVAGRID_BOT_TOKEN_FILE": "/etc/sovagrid-hub/bot.token"}
 
-    def _capture(self, args, *, timeout=20, maximum=512 * 1024, data=None):
+    def _capture(self, args: list[str], *, timeout: int = 20, maximum: int = 512 * 1024, data: bytes | None = None) -> bytes:
         try:
-            input_options = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
+            input_options: CaptureInput = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
             result = subprocess.run(args, **input_options, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, timeout=timeout, check=False,
                                     env=self._environment())
@@ -69,7 +78,7 @@ class Compose:
             raise self.core.Refused("RESTORE_COMPOSE_FAILED")
         return result.stdout
 
-    def _args(self):
+    def _args(self) -> list[str]:
         expected = override(self.plan)
         descriptor = self.restore.backup._safe_open(self.overlay)
         try:
@@ -86,7 +95,7 @@ class Compose:
             raise self.core.Refused("RESTORE_COMPOSE_FAILED")
         return [*DOCKER, *args[1:], "--project-name", "sovagrid", "-f", str(self.restore.backup._host(self.overlay))]
 
-    def _runtime_images(self, expected=None, *, loaded=True):
+    def _runtime_images(self, expected: object = None, *, loaded: bool = True) -> dict[str, str]:
         self.image_adapter._desired({"kind": "images", "resource": "sovagrid-compose-images",
                                      "desired": {"services": self.images}})
         if expected is not None and (not isinstance(expected, dict) or set(expected) != set(self.services) or
@@ -96,18 +105,18 @@ class Compose:
         if not loaded:
             if expected is None:
                 raise self.core.Refused("INVALID_RESTORE_PROOF")
-            return expected
+            return cast(dict[str, str], expected)
         actual = self.image_adapter.resolved(self.images)
         if expected is not None and actual != expected:
             raise self.core.Refused("RESTORE_IMAGE_CHANGED")
         return actual
 
-    def _proof_images(self, proof):
+    def _proof_images(self, proof: Proof) -> dict[str, str]:
         if proof.get("image_content_sha256") != hashlib.sha256(self.core._canonical(self.images)).hexdigest():
             raise self.core.Refused("INVALID_RESTORE_PROOF")
         return self._runtime_images(proof.get("runtime_images"), loaded=False)
 
-    def _configuration(self, runtime_images):
+    def _configuration(self, runtime_images: dict[str, str]) -> tuple[list[str], str, dict[str, str], bytes]:
         self._runtime_images(runtime_images, loaded=False)
         args = self._args()
         raw = self._capture([*args, "config", "--format", "json"])
@@ -190,7 +199,7 @@ class Compose:
         return (args, hashlib.sha256(self.core._canonical(pinned)).hexdigest(),
                 {name: hashes[name] for name in self.services}, data)
 
-    def _containers(self, proof):
+    def _containers(self, proof: Proof) -> dict[str, ContainerRecord]:
         runtime_images = self._proof_images(proof)
         ids = self._capture([*DOCKER, "ps", "-a", "--no-trunc", "--filter",
                              "label=com.docker.compose.project=sovagrid", "--format", "{{.ID}}"], maximum=4096).decode("ascii").splitlines()
@@ -198,7 +207,7 @@ class Compose:
             raise self.core.Refused("RESTORE_CONTAINER_CHANGED")
         projection = ('{"id":{{json .Id}},"image":{{json .Image}},"labels":{{json .Config.Labels}},'
                       '"running":{{json .State.Running}},"health":{{if index .State "Health"}}{{json .State.Health.Status}}{{else}}null{{end}}}')
-        records = {}
+        records: dict[str, ContainerRecord] = {}
         for identity in ids:
             try:
                 value = json.loads(self._capture([*DOCKER, "inspect", "--format", projection, identity], maximum=16384),
@@ -212,12 +221,12 @@ class Compose:
                         any(labels.get(key) != label for key, label in self.labels.items()) or
                         value["image"] != runtime_images[service] or type(value["running"]) is not bool):
                     raise self.core.Refused("RESTORE_CONTAINER_CHANGED")
-                records[service] = value
+                records[service] = cast("ContainerRecord", value)
             except (ValueError, TypeError, KeyError, UnicodeError) as exc:
                 raise self.core.Refused("RESTORE_CONTAINER_CHANGED") from exc
         return records
 
-    def _networks(self, container_ids):
+    def _networks(self, container_ids: list[str]) -> list[str]:
         ids = self._capture([*DOCKER, "network", "ls", "--no-trunc", "--filter",
                              "label=com.docker.compose.project=sovagrid", "--format", "{{.ID}}"], maximum=4096).decode("ascii").splitlines()
         if len(ids) > 1 or any(CONTAINER.fullmatch(value) is None for value in ids):
@@ -236,23 +245,23 @@ class Compose:
                 raise self.core.Refused("RESTORE_NETWORK_CHANGED") from exc
         return ids
 
-    def _desired(self, step):
+    def _desired(self, step: Step) -> None:
         if (step["kind"] != "compose" or step["resource"] != "sovagrid" or
                 step["desired"] != {"services": self.services, "images": self.images}):
             raise self.core.Refused("INVALID_RESTORE_COMPOSE")
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         self._desired(step)
         runtime_images = self._runtime_images()
         _args, digest, hashes, _data = self._configuration(runtime_images)
-        proof = {"config_sha256": digest, "config_hashes": hashes,
+        proof: Proof = {"config_sha256": digest, "config_hashes": hashes,
                  "labels": self.labels, "absent": True, "runtime_images": runtime_images,
                  "image_content_sha256": hashlib.sha256(self.core._canonical(self.images)).hexdigest()}
         if self._containers(proof) or self._networks([]):
             raise self.core.Refused("RESTORE_PROJECT_EXISTS")
         return proof
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         self._desired(step)
         if proof != self.prepare(step):
             raise self.core.Refused("RESTORE_COMPOSE_CHANGED")
@@ -260,7 +269,7 @@ class Compose:
         self._runtime_images(proof["runtime_images"])
         self._capture([*args, "up", "-d", "--no-build", "--pull", "never", *self.services], timeout=180, data=data)
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         self._desired(step)
         if proof.get("labels") != self.labels or proof.get("absent") is not True:
             raise self.core.Refused("INVALID_RESTORE_PROOF")
@@ -275,7 +284,7 @@ class Compose:
         if not self._networks([value["id"] for value in records.values()]):
             raise self.core.Refused("RESTORE_NETWORK_CHANGED")
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         self._desired(step)
         if proof.get("labels") != self.labels or proof.get("absent") is not True or set(proof.get("config_hashes", {})) != set(self.services):
             raise self.core.Refused("INVALID_RESTORE_PROOF")
@@ -298,7 +307,7 @@ class Compose:
         if self._networks([]):
             raise self.core.Refused("RESTORE_NETWORK_CHANGED")
 
-    def _http_health(self):
+    def _http_health(self) -> None:
         ca = self.restore.backup._host("/etc/sovagrid/hub-ca.pem")
         context = ssl.create_default_context(cafile=str(ca))
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
@@ -339,7 +348,7 @@ class Compose:
                     if response.status != 200 or b"SovaGrid" not in response.read(65536):
                         raise self.core.Refused("RESTORE_PUBLIC_UNHEALTHY")
 
-    def health(self, proof, *, timeout=90):
+    def health(self, proof: Proof, *, timeout: int = 90) -> None:
         deadline = time.monotonic() + timeout
         while True:
             try:

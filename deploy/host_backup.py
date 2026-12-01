@@ -21,6 +21,8 @@ import io
 import json
 import os
 from pathlib import Path
+from collections.abc import Iterator
+from typing import Protocol, TypedDict, cast
 import re
 import shutil
 import stat
@@ -127,6 +129,61 @@ NON_WRITERS = {
 
 class Refused(RuntimeError):
     """Stable public code, never a filename or secret value."""
+
+
+class ArchiveSummary(TypedDict):
+    id: str
+    created_at: str
+    layout: str
+    bytes: int
+    files: int
+
+
+class ArchiveManifest(ArchiveSummary):
+    protocol: str
+    sha256: object
+    source_manifest_sha256: object
+
+
+class ArchiveReply(TypedDict, total=False):
+    ok: bool
+    protocol: str
+    archive: ArchiveSummary
+    verified: bool
+
+
+class BackupPlan(TypedDict):
+    ok: bool
+    protocol: str
+    layout: str
+    active_units: list[str]
+    running_containers: list[str]
+    offline_ready: bool
+
+
+class SourceReply(TypedDict):
+    ok: bool
+    protocol: str
+    manifest_sha256: str
+
+
+class ArchiveList(TypedDict):
+    ok: bool
+    protocol: str
+    archives: list[ArchiveSummary]
+
+
+class SourceMetadata(Protocol):
+    @property
+    def st_mode(self) -> int: ...
+    @property
+    def st_uid(self) -> int: ...
+    @property
+    def st_gid(self) -> int: ...
+    @property
+    def st_nlink(self) -> int: ...
+    @property
+    def st_size(self) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -283,7 +340,7 @@ def _safe_open(path: Path, *, directory: bool = False) -> int:
         raise
 
 
-def _check(info: os.stat_result, source: Source, *, directory: bool) -> None:
+def _check(info: SourceMetadata, source: Source, *, directory: bool) -> None:
     if source.path in ("/etc/sovagrid/agent.json", "/etc/sovagrid/agent.token"):
         try:
             agent_gid = grp.getgrnam("sovagrid").gr_gid
@@ -699,7 +756,7 @@ def _require_offline(layout: str) -> None:
         raise Refused("CONTAINERS_RUNNING")
 
 
-def plan() -> dict:
+def plan() -> BackupPlan:
     _require_root()
     layout = _layout()
     active, containers = _active_writers(layout)
@@ -709,7 +766,7 @@ def plan() -> dict:
 
 
 @contextmanager
-def _promotion_lock():
+def _promotion_lock() -> Iterator[None]:
     """Serialize a direct Hub-only archive with local collector changes.
 
     Acquire this before candidate/public locks, matching the Hub-only updater's
@@ -740,7 +797,7 @@ def _promotion_lock():
 
 
 @contextmanager
-def _locks():
+def _locks() -> Iterator[None]:
     locks = []
     try:
         for path in (CANDIDATE_LOCK, PUBLIC_LOCK):
@@ -835,7 +892,7 @@ def _source_manifest() -> str | None:
     return digest
 
 
-def source() -> dict:
+def source() -> SourceReply:
     """Return the installed source generation for compare-and-set requests."""
     _require_root()
     digest = _source_manifest()
@@ -845,7 +902,7 @@ def source() -> dict:
 
 
 class _LimitedReader(io.RawIOBase):
-    def __init__(self, fd: int, size: int, deadline: float):
+    def __init__(self, fd: int, size: int, deadline: float) -> None:
         self.fd, self.remaining, self.deadline = fd, size, deadline
         self.digest = hashlib.sha256()
 
@@ -937,11 +994,12 @@ def _sync(directory: Path) -> None:
         os.close(fd)
 
 
-def _summary(manifest: dict) -> dict:
-    return {key: manifest[key] for key in ("id", "created_at", "layout", "bytes", "files")}
+def _summary(manifest: ArchiveManifest) -> ArchiveSummary:
+    return {"id": manifest["id"], "created_at": manifest["created_at"],
+            "layout": manifest["layout"], "bytes": manifest["bytes"], "files": manifest["files"]}
 
 
-def _create_locked(identity: str | None = None) -> dict:
+def _create_locked(identity: str | None = None) -> ArchiveReply:
     """Create while the caller holds candidate and public-Web locks."""
     _require_root()
     layout = _layout()
@@ -1006,7 +1064,7 @@ def _create_locked(identity: str | None = None) -> dict:
         _require_offline(layout)
         if time.monotonic() > deadline:
             raise Refused("TIME_LIMIT")
-        manifest = {"protocol": PROTOCOL, "id": identity,
+        manifest: ArchiveManifest = {"protocol": PROTOCOL, "id": identity,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "layout": layout, "bytes": size, "files": len(entries),
                     "sha256": digest, "source_manifest_sha256": source_digest}
@@ -1035,13 +1093,13 @@ def _create_locked(identity: str | None = None) -> dict:
     return {"ok": True, "protocol": PROTOCOL, "archive": _summary(manifest)}
 
 
-def create() -> dict:
+def create() -> ArchiveReply:
     _require_root()
     with _promotion_lock(), _locks():
         return _create_locked()
 
 
-def _record(identity: str) -> dict:
+def _record(identity: str) -> ArchiveManifest:
     if not ID.fullmatch(identity):
         raise Refused("INVALID_ID")
     if not _present(OUTPUT):
@@ -1089,10 +1147,10 @@ def _record(identity: str) -> dict:
         raise Refused("INVALID_MANIFEST") from exc
     if archive.stat().st_size != value["bytes"]:
         raise Refused("ARCHIVE_CHANGED")
-    return value
+    return cast(ArchiveManifest, value)
 
 
-def list_archives() -> dict:
+def list_archives() -> ArchiveList:
     _require_root()
     if not _present(OUTPUT):
         return {"ok": True, "protocol": PROTOCOL, "archives": []}
@@ -1103,7 +1161,7 @@ def list_archives() -> dict:
     return {"ok": True, "protocol": PROTOCOL, "archives": records}
 
 
-def verify(identity: str) -> dict:
+def verify(identity: str) -> ArchiveReply:
     _require_root()
     deadline = time.monotonic() + MAX_SECONDS
     manifest = _record(identity)
@@ -1116,7 +1174,7 @@ def verify(identity: str) -> dict:
     # design can consume it.
     try:
         with tarfile.open(archive, "r:gz") as stream:
-            seen = set()
+            seen: set[str] = set()
             total = 0
             for member in stream:
                 if time.monotonic() > deadline:
@@ -1140,6 +1198,7 @@ def verify(identity: str) -> dict:
 
 def main(argv: list[str]) -> int:
     try:
+        result: ArchiveReply | BackupPlan | SourceReply | ArchiveList
         if argv == ["create"]:
             result = create()
         elif argv == ["plan"]:

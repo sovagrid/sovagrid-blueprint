@@ -17,6 +17,11 @@ import re
 import subprocess
 import sys
 import uuid
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Iterator, cast
+
+if TYPE_CHECKING:
+    from deploy.portable_restore_types import ApplyStatus, RetryStatus, TargetControl, TargetStatus, TransferRequest
 
 sys.dont_write_bytecode = True
 PROTOCOL = "sovagrid-portable-restore-target-v1"
@@ -35,9 +40,10 @@ def _need(value: object, code: str) -> None:
         raise Refused(code)
 
 
-def _load(filename, name):
+def _load(filename: str, name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
-    _need(spec is not None and spec.loader is not None, "RUNNER_UNAVAILABLE")
+    if spec is None or spec.loader is None:
+        raise Refused("RUNNER_UNAVAILABLE")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
@@ -45,14 +51,14 @@ def _load(filename, name):
 
 
 @contextmanager
-def _context(identity):
+def _context(identity: str) -> Iterator[tuple[Any, Any, Any, TransferRequest, int]]:
     _need(os.geteuid() == 0 and isinstance(identity, str) and ID.fullmatch(identity), "INVALID_TARGET_OPERATION")
-    receiver = _load("portable_restore_receiver.py", "_sovagrid_target_receiver")
+    receiver: Any = _load("portable_restore_receiver.py", "_sovagrid_target_receiver")
     runner = receiver.verified_runner(identity)
     _need(Path(__file__).resolve() == runner / "sovagrid-blueprint/deploy/portable_restore_target.py", "RUNNER_IDENTITY_MISMATCH")
     request = receiver.load_request(identity)
-    restored = _load("host_restore.py", "_sovagrid_target_host_restore")
-    core = _load("portable_restore_apply.py", "_sovagrid_target_restore_core")
+    restored: Any = _load("host_restore.py", "_sovagrid_target_host_restore")
+    core: Any = _load("portable_restore_apply.py", "_sovagrid_target_restore_core")
     descriptor = restored.backup._safe_open(runner.parent, directory=True)
     try:
         core._private(os.fstat(descriptor), directory=True, uid=ROOT_UID, gid=ROOT_GID)
@@ -62,7 +68,7 @@ def _context(identity):
 
 
 @contextmanager
-def _lock(core, fd, name):
+def _lock(core: Any, fd: int, name: str) -> Iterator[None]:
     descriptor = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
     try:
         core._private(os.fstat(descriptor), directory=False, uid=ROOT_UID, gid=ROOT_GID)
@@ -75,7 +81,7 @@ def _lock(core, fd, name):
         os.close(descriptor)
 
 
-def _control(core, fd, identity, request_sha):
+def _control(core: Any, fd: int, identity: str, request_sha: str) -> TargetControl | None:
     try:
         raw, _ = core._read_atomic_private_at(fd, CONTROL, maximum=16384, uid=ROOT_UID, gid=ROOT_GID)
     except FileNotFoundError:
@@ -89,10 +95,10 @@ def _control(core, fd, identity, request_sha):
         value["phase"] in ("accepted", "running", "finished", "failed") and
         (value["apply_review_sha256"] is None or isinstance(value["apply_review_sha256"], str) and SHA.fullmatch(value["apply_review_sha256"])) and
         (value["error"] is None or isinstance(value["error"], str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", value["error"])), "INVALID_TARGET_JOURNAL")
-    return value
+    return cast("TargetControl", value)
 
 
-def _save(core, fd, value):
+def _save(core: Any, fd: int, value: TargetControl) -> None:
     # Caller holds the operation control lock and has read/validated old state.
     temporary = ".target-operation-" + uuid.uuid4().hex + ".tmp"
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
@@ -113,7 +119,7 @@ def _save(core, fd, value):
             pass
 
 
-def _tool(args, *, timeout=30, accepted=(0,)):
+def _tool(args: list[str], *, timeout: float = 30, accepted: tuple[int, ...] = (0,)) -> str:
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=timeout, check=False, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
@@ -126,20 +132,20 @@ def _tool(args, *, timeout=30, accepted=(0,)):
         raise Refused("RESTORE_WORKER_START_UNCERTAIN") from exc
 
 
-def _kernel(restore, core, archive):
+def _kernel(restore: Any, core: Any, archive: str) -> ApplyStatus | None:
     try:
-        return core.host_status(restore, archive)
+        return cast("ApplyStatus", core.host_status(restore, archive))
     except (core.Refused, FileNotFoundError) as exc:
         if isinstance(exc, FileNotFoundError) or str(exc) in ("RESTORE_NOT_FOUND", "STAGE_NOT_FOUND"):
             return None
         raise
 
 
-def _status(receiver, restore, core, request, fd):
+def _status(receiver: Any, restore: Any, core: Any, request: TransferRequest, fd: int) -> TargetStatus:
     transfer = receiver.request_status(request["operation_id"])
     state = _control(core, fd, request["operation_id"], transfer["request_sha256"])
     kernel = _kernel(restore, core, request["archive_id"])
-    retry_state = core.host_retry_status(restore, request["archive_id"]) if kernel is None else None
+    retry_state: RetryStatus | None = core.host_retry_status(restore, request["archive_id"]) if kernel is None else None
     active = False
     if state is not None:
         active = _tool(["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", state["unit"]],
@@ -166,12 +172,12 @@ def _status(receiver, restore, core, request, fd):
                                 None if kernel is None else kernel.get("terminal_sha256")), "error": error}
 
 
-def status(identity):
+def status(identity: str) -> TargetStatus:
     with _context(identity) as context:
         return _status(*context)
 
 
-def preview(identity):
+def preview(identity: str) -> TargetStatus:
     with _context(identity) as (receiver, restore, core, request, fd):
         status = _status(receiver, restore, core, request, fd)
         _need(status["registered"] and not status["worker_active"], "RESTORE_TARGET_NOT_READY")
@@ -188,7 +194,7 @@ def preview(identity):
                 "apply_review_sha256": review["apply_review_sha256"]}
 
 
-def launch(identity, action, review=None):
+def launch(identity: str, action: str, review: str | None = None) -> TargetStatus:
     _need(action in ("apply", "recover"), "INVALID_TARGET_ACTION")
     _need(review is None if action == "recover" else isinstance(review, str) and SHA.fullmatch(review), "INVALID_RESTORE_REVIEW")
     with _context(identity) as (receiver, restore, core, request, fd):
@@ -208,7 +214,7 @@ def launch(identity, action, review=None):
                     return current
             with _lock(core, fd, ".worker.lock"):
                 nonce = uuid.uuid4().hex
-                value = {"protocol": PROTOCOL, "operation_id": identity, "request_sha256": current["request_sha256"],
+                value: TargetControl = {"protocol": PROTOCOL, "operation_id": identity, "request_sha256": current["request_sha256"],
                          "action": action, "worker_nonce": nonce,
                          "unit": "sg-host-restore-" + identity + "-" + nonce[:12] + ".service",
                          "phase": "accepted", "apply_review_sha256": review, "error": None}
@@ -224,13 +230,14 @@ def launch(identity, action, review=None):
         return {**current, "phase": "accepted", "action": action, "worker_active": True, "error": None}
 
 
-def worker(identity, action, nonce):
+def worker(identity: str, action: str, nonce: str) -> None:
     with _context(identity) as (receiver, restore, core, request, fd), _lock(core, fd, ".worker.lock"):
         transfer = receiver.request_status(identity)
         with _lock(core, fd, ".control.lock"):
             value = _control(core, fd, identity, transfer["request_sha256"])
             _need(value is not None and value["worker_nonce"] == nonce and value["action"] == action and
                   value["phase"] == "accepted" and transfer["registered"], "STALE_TARGET_WORKER")
+            value = cast("TargetControl", value)
             value["phase"] = "running"
             _save(core, fd, value)
         error = None
@@ -244,12 +251,12 @@ def worker(identity, action, nonce):
             error = code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "RESTORE_WORKER_FAILED"
         with _lock(core, fd, ".control.lock"):
             latest = _control(core, fd, identity, transfer["request_sha256"])
-            _need(latest["worker_nonce"] == nonce, "STALE_TARGET_WORKER")
-            value.update(phase="finished" if error is None else "failed", error=error)
+            _need(cast("TargetControl", latest)["worker_nonce"] == nonce, "STALE_TARGET_WORKER")
+            value.update({"phase": "finished" if error is None else "failed", "error": error})
             _save(core, fd, value)
 
 
-def retry(identity, terminal):
+def retry(identity: str, terminal: str) -> TargetStatus:
     _need(isinstance(terminal, str) and SHA.fullmatch(terminal), "INVALID_RESTORE_REVIEW")
     with _context(identity) as (receiver, restore, core, request, fd), _lock(core, fd, ".control.lock"), _lock(core, fd, ".worker.lock"):
         result = core.retry_host(restore, request["archive_id"], terminal)
@@ -265,7 +272,7 @@ def retry(identity, terminal):
         return {**current, "phase": "ready", "retry": result, "requires_fresh_preview": True}
 
 
-def dispatch_frame(identity, frame):
+def dispatch_frame(identity: str, frame: Any) -> TargetStatus:
     fields = {"preview": {"action"}, "start": {"action", "apply_review_sha256"},
               "operation-status": {"action"}, "recover": {"action"}, "retry": {"action", "terminal_sha256"}}
     _need(isinstance(frame, dict) and isinstance(frame.get("action"), str) and
@@ -282,7 +289,7 @@ def dispatch_frame(identity, frame):
     return retry(identity, frame["terminal_sha256"])
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
     try:
         if len(argv) == 4 and argv[0] == "worker":
             worker(argv[1], argv[2], argv[3])

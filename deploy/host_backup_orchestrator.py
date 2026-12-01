@@ -23,7 +23,9 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any
+from collections.abc import Iterator
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 import uuid
 import urllib.request
 
@@ -31,7 +33,7 @@ import urllib.request
 sys.dont_write_bytecode = True
 
 
-def _sibling(filename: str, name: str):
+def _sibling(filename: str, name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
     if spec is None or spec.loader is None:
         raise RuntimeError("SovaGrid backup source unavailable")
@@ -47,9 +49,14 @@ def _sibling(filename: str, name: str):
     return module
 
 
-backup = _sibling("host_backup.py", "_sovagrid_host_backup")
-update = _sibling("remote_update_worker.py", "_sovagrid_backup_compose")
-images = _sibling("host_image_export.py", "_sovagrid_backup_images")
+if TYPE_CHECKING:
+    from deploy import host_backup as backup
+    from deploy import remote_update_worker as update
+    from deploy import host_image_export as images
+else:
+    backup = _sibling("host_backup.py", "_sovagrid_host_backup")
+    update = _sibling("remote_update_worker.py", "_sovagrid_backup_compose")
+    images = _sibling("host_image_export.py", "_sovagrid_backup_images")
 
 PROTOCOL = "sovagrid-host-backup-operation-v1"
 PORTABLE_RECEIPT_V1 = "sovagrid-portable-host-receipt-v1"
@@ -415,7 +422,7 @@ def _public(value: dict[str, Any]) -> dict[str, Any]:
 
 
 @contextmanager
-def _global_lock(*, wait: bool = False):
+def _global_lock(*, wait: bool = False) -> Iterator[None]:
     directory = _state_dir(create=True)
     target = directory / ".lock"
     fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -440,7 +447,7 @@ def _global_lock(*, wait: bool = False):
 
 
 @contextmanager
-def _promotion_lock(identity: str):
+def _promotion_lock(identity: str) -> Iterator[None]:
     """Serialize only promoted-Hub snapshots with local collector changes."""
     if _record(identity)["layout"] != "hub-only":
         yield
@@ -538,7 +545,7 @@ def _unit_hashes(units: list[str]) -> dict[str, str]:
     return result
 
 
-def _managed_unit_sources(layout: str) -> tuple:
+def _managed_unit_sources(layout: str) -> tuple[backup.Source, ...]:
     # The static FULL sources include Amnezia control units in addition to
     # updater SNAPSHOT units returned by backup._unit_paths(layout).
     return tuple(source for source in backup._sources(layout)
@@ -590,7 +597,7 @@ def _unit_states_unchanged(value: dict[str, Any], *, include_active: bool) -> bo
     current = _unit_states(value["layout"])
     expected = value["unit_states"]
     if include_active:
-        return current == expected
+        return bool(current == expected)
     return (set(current) == set(expected) and
             all(current[name]["sha256"] == state["sha256"] and
                 current[name]["enablement"] == state["enablement"]
@@ -657,8 +664,8 @@ def _restart(value: dict[str, Any]) -> None:
         selected = [unit for unit in value["active_units"] if unit.endswith(suffix)]
         if selected:
             _command(["systemctl", "start", *selected], timeout=60)
-    current = backup.plan()
-    if (current["running_containers"] != value["running_containers"] or
+    current_plan = backup.plan()
+    if (current_plan["running_containers"] != value["running_containers"] or
             _container_ids(value["running_containers"]) != value["container_ids"]):
         raise Refused("RESTART_INCOMPLETE")
     for unit in value["active_units"]:
@@ -698,7 +705,7 @@ def _ready(value: dict[str, Any]) -> None:
     raise Refused("HUB_UNHEALTHY")
 
 
-def _reconcile_archive(value: dict[str, Any]) -> dict[str, Any] | None:
+def _reconcile_archive(value: dict[str, Any]) -> backup.ArchiveSummary | None:
     """Find the one pre-pinned archive; remove only its incomplete own files."""
     if not os.path.lexists(backup.OUTPUT):
         return None
@@ -745,7 +752,7 @@ def _portable_images(value: dict[str, Any]) -> dict[str, dict[str, str]]:
     return installed
 
 
-def _portable_receipt(value: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any]:
+def _portable_receipt(value: dict[str, Any], artifact: images.ImageManifest) -> images.PortableReceipt:
     host = backup._record(value["archive_id"])
     if (artifact["id"] != value["archive_id"] or
             artifact["host_archive_sha256"] != host["sha256"] or
@@ -759,7 +766,7 @@ def _portable_receipt(value: dict[str, Any], artifact: dict[str, Any]) -> dict[s
             artifact["container_ids"] != value["container_ids"]):
         raise Refused("IMAGE_CHANGED")
     v2 = "unit_states" in value
-    receipt = {"protocol": PORTABLE_RECEIPT if v2 else PORTABLE_RECEIPT_V1,
+    receipt: images.PortableReceipt = {"protocol": PORTABLE_RECEIPT if v2 else PORTABLE_RECEIPT_V1,
                "host_archive_id": value["archive_id"],
                "host_archive_sha256": host["sha256"],
                "source_manifest_sha256": value["expected_manifest_sha256"],

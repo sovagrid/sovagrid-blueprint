@@ -24,6 +24,11 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import TYPE_CHECKING, Any, Mapping, cast
+
+if TYPE_CHECKING:
+    from deploy.portable_restore_apply import Inputs
+    from deploy.portable_restore_types import FileProof, Proof, QueueOutcome, QueueReceipt, ResourcePlan, Step
 
 
 DATABASE = "/var/lib/sovagrid/hub/hub.sqlite"
@@ -118,24 +123,24 @@ except BaseException:
 
 
 class Queue:
-    def __init__(self, restore, core, plan, inputs=None):
+    def __init__(self, restore: Any, core: Any, plan: ResourcePlan, inputs: Inputs | None = None) -> None:
         self.restore, self.core, self.inputs = restore, core, inputs
-        self.identity = core._id(plan["id"])
+        self.identity: str = core._id(plan["id"])
         self.uid, self.gid = restore.backup.ROOT_UID, restore.backup.ROOT_GID
 
-    def _check(self, step):
+    def _check(self, step: Step) -> None:
         if (step["kind"] != "queue" or step["resource"] != DATABASE or
                 step["desired"] != POLICY):
             raise self.core.Refused("INVALID_RESTORE_QUEUE")
 
     @staticmethod
-    def _exists(parent, name):
+    def _exists(parent: int, name: str) -> os.stat_result | None:
         try:
             return os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return None
 
-    def _open(self, step):
+    def _open(self, step: Step) -> tuple[int, int]:
         self._check(step)
         parent, name = self.core._safe_parent(self.restore.backup.ROOT,
                                              str(Path(DATABASE).parent), uid=self.uid)
@@ -156,7 +161,7 @@ class Queue:
             os.close(hub)
             raise
 
-    def _file(self, parent, name, *, uid=HUB_UID, gid=HUB_GID, maximum=MAX_DATABASE):
+    def _file(self, parent: int, name: str, *, uid: int = HUB_UID, gid: int = HUB_GID, maximum: int = MAX_DATABASE) -> FileProof:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         try:
             before = os.fstat(descriptor)
@@ -183,7 +188,7 @@ class Queue:
         finally:
             os.close(descriptor)
 
-    def _files(self, parent):
+    def _files(self, parent: int) -> dict[str, FileProof]:
         result = {}
         for name in FILES:
             if self._exists(parent, name) is not None:
@@ -193,7 +198,7 @@ class Queue:
             raise self.core.Refused("RESTORE_QUEUE_DATABASE_MISSING")
         return result
 
-    def _name(self, proof):
+    def _name(self, proof: Proof) -> str:
         if (not isinstance(proof, dict) or set(proof) != {
                 "parent", "hub", "hub_times", "nonce", "original", "at"} or
                 not isinstance(proof["nonce"], str) or self.core.ID.fullmatch(proof["nonce"]) is None or
@@ -202,26 +207,26 @@ class Queue:
             raise self.core.Refused("INVALID_RESTORE_PROOF")
         return ".sovagrid-restore-queue-" + self.identity + "-" + proof["nonce"]
 
-    def _parents(self, hub, parent, proof):
+    def _parents(self, hub: int, parent: int, proof: Proof) -> None:
         self._name(proof)
         for descriptor, key in ((hub, "hub"), (parent, "parent")):
             info = os.fstat(descriptor)
-            if [info.st_dev, info.st_ino] != proof[key]:
+            if [info.st_dev, info.st_ino] != cast(Mapping[str, object], proof)[key]:
                 raise self.core.Refused("RESTORE_PARENT_CHANGED")
 
-    def _marker(self, proof):
-        return self.core._canonical({"protocol": "sovagrid-restore-queue-owner-v1",
-                                     "id": self.identity, "intent": proof}) + b"\n"
+    def _marker(self, proof: Proof) -> bytes:
+        return cast(bytes, self.core._canonical({"protocol": "sovagrid-restore-queue-owner-v1",
+                                     "id": self.identity, "intent": proof}) + b"\n")
 
-    def _private_read(self, parent, name):
+    def _private_read(self, parent: int, name: str) -> bytes:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         try:
             raw, _fp = self.core._read_private_fd(descriptor, maximum=16384, uid=self.uid, gid=self.gid)
-            return raw
+            return cast(bytes, raw)
         finally:
             os.close(descriptor)
 
-    def _write(self, parent, name, raw):
+    def _write(self, parent: int, name: str, raw: bytes) -> None:
         descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
                              os.O_CLOEXEC, 0o600, dir_fd=parent)
         try:
@@ -233,7 +238,7 @@ class Queue:
             os.close(descriptor)
         os.fsync(parent)
 
-    def _directory(self, parent, name, uid, gid, *, create=False):
+    def _directory(self, parent: int, name: str, uid: int, gid: int, *, create: bool = False) -> int:
         if create:
             os.mkdir(name, 0o700, dir_fd=parent)
         descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
@@ -250,7 +255,7 @@ class Queue:
             os.close(descriptor)
             raise
 
-    def _receipt(self, work, proof):
+    def _receipt(self, work: int, proof: Proof) -> QueueReceipt:
         if self._private_read(work, "owner") != self._marker(proof):
             raise self.core.Refused("RESTORE_QUEUE_OWNER_CHANGED")
         try:
@@ -264,13 +269,13 @@ class Queue:
                     "queued_jobs_cancelled", "pending_commands_removed"} or
                 any(type(value) is not int or value < 0 for value in result["counts"].values())):
             raise self.core.Refused("RESTORE_QUEUE_PROOF_CHANGED")
-        return result
+        return cast("QueueReceipt", result)
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         hub, parent = self._open(step)
         try:
             info, hub_info = os.fstat(parent), os.fstat(hub)
-            proof = {"parent": [info.st_dev, info.st_ino], "hub": [hub_info.st_dev, hub_info.st_ino],
+            proof: Proof = {"parent": [info.st_dev, info.st_ino], "hub": [hub_info.st_dev, hub_info.st_ino],
                      "hub_times": [hub_info.st_atime_ns, hub_info.st_mtime_ns],
                      "nonce": uuid.uuid4().hex, "original": self._files(hub), "at": int(time.time())}
             if self._exists(parent, self._name(proof)) is not None:
@@ -280,7 +285,7 @@ class Queue:
             os.close(hub)
             os.close(parent)
 
-    def _move(self, source_parent, target_parent, name):
+    def _move(self, source_parent: int, target_parent: int, name: str) -> None:
         """Atomic cross-directory rename that cannot overwrite an unknown inode."""
         if not sys.platform.startswith("linux"):
             raise self.core.Refused("UNSUPPORTED_PLATFORM")
@@ -296,7 +301,7 @@ class Queue:
                 raise self.core.Refused("RESTORE_QUEUE_CHANGED")
             raise self.core.Refused("RESTORE_IO_ERROR")
 
-    def _copy(self, source_parent, target_parent, name, expected):
+    def _copy(self, source_parent: int, target_parent: int, name: str, expected: FileProof) -> None:
         source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=source_parent)
         target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
                          os.O_CLOEXEC, 0o600, dir_fd=target_parent)
@@ -325,7 +330,7 @@ class Queue:
             os.close(source)
         os.fsync(target_parent)
 
-    def _quarantine(self, derived, at, security):
+    def _quarantine(self, derived: int, at: int, security: Any) -> tuple[QueueOutcome, frozenset[str]]:
         try:
             result = subprocess.run([sys.executable, "-I", "-S", "-c", security.SQL_PROBE + _HELPER,
                 str(derived), str(HUB_UID), str(HUB_GID), str(at), str(MAX_DATABASE)],
@@ -340,11 +345,11 @@ class Queue:
                     any(type(value) is not int or value < 0 for value in outcome["counts"].values())):
                 raise self.core.Refused("RESTORE_QUEUE_QUARANTINE_FAILED")
             protected = security.parse_features(outcome.pop("protected"))
-            return outcome, protected
+            return cast("QueueOutcome", outcome), protected
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise self.core.Refused("RESTORE_QUEUE_QUARANTINE_FAILED") from exc
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         hub, parent = self._open(step)
         work = original = derived = None
         try:
@@ -396,11 +401,11 @@ class Queue:
             os.fsync(derived)
             os.fsync(hub)
         finally:
-            for descriptor in (derived, original, work, parent, hub):
-                if descriptor is not None:
-                    os.close(descriptor)
+            for open_descriptor in (derived, original, work, parent, hub):
+                if open_descriptor is not None:
+                    os.close(open_descriptor)
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         hub, parent = self._open(step)
         work = original = derived = None
         try:
@@ -414,11 +419,11 @@ class Queue:
                     set(os.listdir(work)) != {"owner", "result.json", "original", "derived"}):
                 raise self.core.Refused("RESTORE_QUEUE_CHANGED")
         finally:
-            for descriptor in (derived, original, work, parent, hub):
-                if descriptor is not None:
-                    os.close(descriptor)
+            for open_descriptor in (derived, original, work, parent, hub):
+                if open_descriptor is not None:
+                    os.close(open_descriptor)
 
-    def _remove_work(self, parent, work, name):
+    def _remove_work(self, parent: int, work: int, name: str) -> None:
         for child in ("original", "derived"):
             os.rmdir(child, dir_fd=work)
         for child in ("result.json", "owner"):
@@ -427,7 +432,7 @@ class Queue:
         os.rmdir(name, dir_fd=parent)
         os.fsync(parent)
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         hub, parent = self._open(step)
         work = original = derived = None
         try:
@@ -472,17 +477,17 @@ class Queue:
                     self._move(original, hub, item)
                     os.fsync(original)
                     os.fsync(hub)
-            os.utime(hub, ns=tuple(proof["hub_times"]))
+            os.utime(hub, ns=cast(tuple[int, int], tuple(proof["hub_times"])))
             os.fsync(hub)
             if self._files(hub) != proof["original"]:
                 raise self.core.Refused("RESTORE_QUEUE_CHANGED")
             self._remove_work(parent, work, name)
         finally:
-            for descriptor in (derived, original, work, parent, hub):
-                if descriptor is not None:
-                    os.close(descriptor)
+            for open_descriptor in (derived, original, work, parent, hub):
+                if open_descriptor is not None:
+                    os.close(open_descriptor)
 
-    def cleanup_commit(self, step, proof):
+    def cleanup_commit(self, step: Step, proof: Proof) -> None:
         """Remove proven retained plaintext originals after durable commit.
 
         Live data may legitimately change after activation; it is never read,
@@ -513,6 +518,6 @@ class Queue:
                 os.fsync(original)
             self._remove_work(parent, work, name)
         finally:
-            for descriptor in (derived, original, work, parent, hub):
-                if descriptor is not None:
-                    os.close(descriptor)
+            for open_descriptor in (derived, original, work, parent, hub):
+                if open_descriptor is not None:
+                    os.close(open_descriptor)

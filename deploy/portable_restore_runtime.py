@@ -16,14 +16,22 @@ import os
 from pathlib import Path
 import stat
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Mapping, cast
+
+if TYPE_CHECKING:
+    from deploy.host_image_export import UnitState
+    from deploy.portable_restore_apply import Images, Identities, Inputs, Journal, Publisher, ResourceDriver, Services
+    from deploy.portable_restore_compose import Compose
+    from deploy.portable_restore_queue import Queue
+    from deploy.portable_restore_shadow import Shadows
+    from deploy.portable_restore_types import Desired, Proof, ResourcePlan, Step, Transaction
 import uuid
 
 
 MAX_PLAN = 8 * 1024**2
 
 
-def _private_file(core, restore, stage_fd, name, raw):
+def _private_file(core: Any, restore: Any, stage_fd: int, name: str, raw: bytes) -> None:
     try:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=stage_fd)
     except FileNotFoundError:
@@ -58,7 +66,7 @@ def _private_file(core, restore, stage_fd, name, raw):
             pass
 
 
-def persist(restore, core, stage_fd, plan):
+def persist(restore: Any, core: Any, stage_fd: int, plan: ResourcePlan) -> None:
     raw = core._canonical(plan) + b"\n"
     if len(raw) > MAX_PLAN:
         raise core.Refused("RESTORE_RESOURCE_PLAN_LIMIT")
@@ -67,7 +75,7 @@ def persist(restore, core, stage_fd, plan):
     _private_file(core, restore, stage_fd, ".apply-compose-" + plan["id"] + ".json", compose.override(plan))
 
 
-def load(restore, core, stage_fd, identity, bindings):
+def load(restore: Any, core: Any, stage_fd: int, identity: str, bindings: dict[str, str]) -> ResourcePlan:
     descriptor = os.open(".apply-plan-" + core._id(identity) + ".json",
                          os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=stage_fd)
     try:
@@ -84,17 +92,17 @@ def load(restore, core, stage_fd, identity, bindings):
                 hashlib.sha256(core._canonical(plan)).hexdigest() != expected["resource_manifest_sha256"]):
             raise core.Refused("RESTORE_PLAN_CHANGED")
         plan["bindings"] = expected
-        return plan
+        return cast("ResourcePlan", plan)
     except (ValueError, UnicodeError, KeyError, TypeError, AttributeError) as exc:
         raise core.Refused("RESTORE_PLAN_CHANGED") from exc
 
 
 class Reload:
-    def __init__(self, core, services, states):
+    def __init__(self, core: Any, services: Services, states: dict[str, UnitState]) -> None:
         self.core, self.services = core, services
         self.hashes = {unit: state["sha256"] for unit, state in states.items()}
 
-    def _check(self, step):
+    def _check(self, step: Step) -> None:
         if (step["kind"] != "reload" or step["resource"] != "sovagrid-units" or
                 step["desired"] != {"unit_hashes": self.hashes}):
             raise self.core.Refused("INVALID_RESTORE_UNIT")
@@ -102,24 +110,24 @@ class Reload:
             self.services._unit({"kind": "enablement", "resource": unit,
                 "desired": {"state": self.services.states[unit]["enablement"], "sha256": digest}})
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         self._check(step)
         return {"unit_hashes": self.hashes}
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         self._check(step)
         if proof != {"unit_hashes": self.hashes}:
             raise self.core.Refused("INVALID_RESTORE_PROOF")
         self.services._command(["daemon-reload"])
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         self._check(step)
         if proof != {"unit_hashes": self.hashes}:
             raise self.core.Refused("INVALID_RESTORE_PROOF")
         for unit in self.hashes:
             self.services._fragment(unit)
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         # Unit files must remain loaded until later service/enablement intents
         # are undone. A final reload runs after all file publications revert.
         if proof != {"unit_hashes": self.hashes}:
@@ -127,18 +135,18 @@ class Reload:
 
 
 class Runtime:
-    def __init__(self, restore: Any, core: Any, plan: dict, journal: Any, *, inputs=None):
+    def __init__(self, restore: Any, core: Any, plan: ResourcePlan, journal: Journal, *, inputs: Inputs | None = None) -> None:
         self.restore, self.core, self.plan, self.journal, self.inputs = restore, core, plan, journal, inputs
         shadows = restore._sibling("portable_restore_shadow.py", "_sovagrid_restore_shadows")
         compose = restore._sibling("portable_restore_compose.py", "_sovagrid_restore_compose")
         queue = restore._sibling("portable_restore_queue.py", "_sovagrid_restore_queue")
         self.shadow_api = shadows
-        self.shadows = shadows.Shadows(restore, core, plan["id"], plan["resources"],
+        self.shadows: Shadows = shadows.Shadows(restore, core, plan["id"], plan["resources"],
                                       uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID)
-        self.publisher = core.Publisher(restore.backup.ROOT, plan["id"],
+        self.publisher: Publisher = core.Publisher(restore.backup.ROOT, plan["id"],
             {resource["target"] for resource in plan["resources"]}, uid=restore.backup.ROOT_UID)
-        self.identities = core.Identities(plan["id"])
-        self.queue = queue.Queue(restore, core, plan, inputs=inputs)
+        self.identities: Identities = core.Identities(plan["id"])
+        self.queue: Queue = queue.Queue(restore, core, plan, inputs=inputs)
         image_inputs = inputs or SimpleNamespace(
             images={"exported_configs": {name: value["config"] for name, value in plan["images"].items()},
                     "rootfs_sha256": {name: value["rootfs_sha256"] for name, value in plan["images"].items()}},
@@ -146,46 +154,46 @@ class Runtime:
             runtime_ids={name: value["runtime_ids"] for name, value in plan["images"].items()},
             exporter=restore._sibling("host_image_export.py", "_sovagrid_restore_reexport"),
             stage_fd=journal.fd, root_uid=restore.backup.ROOT_UID, root_gid=restore.backup.ROOT_GID)
-        self.images = core.Images(image_inputs)
-        self.services = core.Services(restore.backup.ROOT, plan["unit_states"],
+        self.images: Images = core.Images(image_inputs)
+        self.services: Services = core.Services(restore.backup.ROOT, plan["unit_states"],
                                       uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID)
         self.reload = Reload(core, self.services, plan["unit_states"])
-        self.compose = compose.Compose(restore, core, plan,
+        self.compose: Compose = compose.Compose(restore, core, plan,
             restore.STAGING / (".apply-compose-" + plan["id"] + ".json"), image_adapter=self.images)
 
-    def _adapter(self, step):
+    def _adapter(self, step: Step) -> ResourceDriver:
         if step["kind"] in ("group", "user"):
             return self.identities
         if step["kind"] in ("enablement", "service"):
             return self.services
-        adapters = {"images": self.images, "shadow": self.shadows, "publish": self.publisher,
+        adapters: dict[str, ResourceDriver] = {"images": self.images, "shadow": self.shadows, "publish": self.publisher,
                     "reload": self.reload, "compose": self.compose, "queue": self.queue}
         if step["kind"] not in adapters:
             raise self.core.Refused("INVALID_RESTORE_JOURNAL")
         return adapters[step["kind"]]
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         if self.inputs is None:
             raise self.core.Refused("RESTORE_INPUTS_REQUIRED")
         self.inputs.unchanged()
         return self._adapter(step).prepare(step)
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         if self.inputs is None:
             raise self.core.Refused("RESTORE_INPUTS_REQUIRED")
         self.inputs.unchanged()
         self._adapter(step).execute(step, proof)
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         self._adapter(step).verify(step, proof)
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         self._adapter(step).undo(step, proof)
 
-    def rollback_complete(self, value):
+    def rollback_complete(self, value: Transaction) -> None:
         self.services._command(["daemon-reload"])
 
-    def health(self, value):
+    def health(self, value: Transaction) -> None:
         if self.inputs is None:
             raise self.core.Refused("RESTORE_INPUTS_REQUIRED")
         self.inputs.unchanged(hash_contents=True)
@@ -198,18 +206,18 @@ class Runtime:
         imported = [step for step in value["steps"] if step["kind"] == "images"]
         if len(imported) != 1 or imported[0]["state"] != "done":
             raise self.core.Refused("INVALID_RESTORE_JOURNAL")
-        self.images.verify(imported[0], imported[0]["proof"])
-        self.compose.health(compose[0]["proof"])
+        self.images.verify(imported[0], cast("Proof", imported[0]["proof"]))
+        self.compose.health(cast("Proof", compose[0]["proof"]))
         mutable = {"/var/lib/sovagrid", "/var/lib/sovagrid-vpn", "/var/lib/sovagrid-containers",
                    *self.shadow_api.PARENTS}
         for step in value["steps"]:
             if step["kind"] in ("service", "enablement"):
-                self.services.verify(step, step["proof"])
+                self.services.verify(step, cast("Proof", step["proof"]))
             elif step["kind"] == "publish" and step["resource"] not in mutable:
-                self.publisher.verify(step, step["proof"])
+                self.publisher.verify(step, cast("Proof", step["proof"]))
         self._socket_health()
 
-    def _socket_health(self):
+    def _socket_health(self) -> None:
         for unit, socket_path, gid in (
                 ("sovagrid-hub-backup-control.socket", "/run/sovagrid-hub-backup/control.sock", 10001),
                 ("sovagrid-web-agent-control.socket", "/run/sovagrid-web-agent/control.sock", 10005)):
@@ -224,20 +232,20 @@ class Runtime:
             finally:
                 os.close(descriptor)
 
-    def cleanup_commit(self, value):
+    def cleanup_commit(self, value: Transaction) -> None:
         if value["phase"] != "committed":
             return
         for step in reversed(value["steps"]):
             if step["kind"] == "queue":
-                self.queue.cleanup_commit(step, step["proof"])
+                self.queue.cleanup_commit(step, cast("Proof", step["proof"]))
             if step["kind"] == "shadow":
-                self.shadows.cleanup_commit(step, step["proof"])
+                self.shadows.cleanup_commit(step, cast("Proof", step["proof"]))
 
-    def steps(self):
-        result = []
+    def steps(self) -> list[Step]:
+        result: list[Step] = []
 
-        def add(kind, resource, desired):
-            result.append({"kind": kind, "resource": resource, "desired": desired})
+        def add(kind: str, resource: str, desired: Mapping[str, object]) -> None:
+            result.append({"kind": kind, "resource": resource, "desired": cast("Desired", desired)})
 
         for name, gid in sorted(self.plan["identities"]["groups"].items()):
             add("group", name, {"gid": gid})
@@ -249,9 +257,9 @@ class Runtime:
             resource["target"] not in self.shadow_api.PARENTS,
             resource["target"].count("/"), resource["target"]))
         for resource in resources:
-            desired = {"shadow": resource["shadow"], "sha256": resource["sha256"]}
-            add("shadow", resource["target"], desired)
-            add("publish", resource["target"], desired)
+            shadow_desired = {"shadow": resource["shadow"], "sha256": resource["sha256"]}
+            add("shadow", resource["target"], shadow_desired)
+            add("publish", resource["target"], shadow_desired)
         add("queue", "/var/lib/sovagrid/hub/hub.sqlite", {"policy": "cancel-restored-queued-v1"})
         add("reload", "sovagrid-units", {"unit_hashes": {
             name: state["sha256"] for name, state in self.plan["unit_states"].items()}})

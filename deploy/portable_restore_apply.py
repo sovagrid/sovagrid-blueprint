@@ -28,7 +28,13 @@ import subprocess
 import sys
 import tarfile
 import time
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Protocol, cast
+
+if TYPE_CHECKING:
+    from deploy.host_backup import ArchiveManifest
+    from deploy.host_image_export import ImageManifest, ImagePlatform, UnitState
+    from deploy.public_web import PublicConfig
+    from deploy.portable_restore_types import (ApplyPreview, ApplyStatus, Desired, EnablementLink, ImageDesired, Proof, Resource, ResourceEntry, ResourcePlan, Step, Transaction, TreeProof)
 import uuid
 
 
@@ -71,7 +77,7 @@ class Refused(RuntimeError):
     """Stable refusal code, without subprocess output or private file names."""
 
 
-def _unique(pairs: list[tuple[str, Any]]) -> dict:
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -80,7 +86,7 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict:
     return result
 
 
-def _canonical(value: Any) -> bytes:
+def _canonical(value: object) -> bytes:
     try:
         return json.dumps(value, sort_keys=True, separators=(",", ":"),
                           ensure_ascii=True, allow_nan=False).encode("ascii")
@@ -111,7 +117,7 @@ def _write(fd: int, raw: bytes) -> None:
         view = view[written:]
 
 
-def _validate_step(step: Any, index: int) -> None:
+def _validate_step(step: object, index: int) -> None:
     if (not isinstance(step, dict) or
             set(step) != {"index", "kind", "resource", "desired", "state", "proof"} or
             type(step["index"]) is not int or step["index"] != index or
@@ -130,7 +136,7 @@ def _validate_step(step: Any, index: int) -> None:
         raise Refused("INVALID_RESTORE_JOURNAL")
 
 
-def _validate(value: Any, identity: str) -> None:
+def _validate(value: object, identity: str) -> None:
     if (not isinstance(value, dict) or set(value) != {
             "protocol", "id", "bindings", "layout", "phase", "generation",
             "steps", "error"} or value["protocol"] != PROTOCOL or
@@ -168,14 +174,14 @@ class Journal:
     lifetime. Root UID/GID overrides exist solely for unprivileged local tests.
     """
 
-    def __init__(self, directory_fd: int, identity: str, *, uid: int = 0, gid: int = 0):
+    def __init__(self, directory_fd: int, identity: str, *, uid: int = 0, gid: int = 0) -> None:
         self.fd = directory_fd
         self.identity = _id(identity)
         self.uid, self.gid = uid, gid
         _private(os.fstat(self.fd), directory=True, uid=uid, gid=gid)
         self.name = ".apply-" + self.identity + ".json"
 
-    def read(self) -> dict | None:
+    def read(self) -> Transaction | None:
         try:
             raw, _ = _read_atomic_private_at(self.fd, self.name, maximum=MAX_JOURNAL,
                 uid=self.uid, gid=self.gid, changed_code="RESTORE_JOURNAL_CHANGED",
@@ -187,9 +193,9 @@ class Journal:
         except (ValueError, UnicodeError) as exc:
             raise Refused("INVALID_RESTORE_JOURNAL") from exc
         _validate(value, self.identity)
-        return value
+        return cast("Transaction", value)
 
-    def save(self, value: dict, *, initial: bool = False) -> None:
+    def save(self, value: Transaction, *, initial: bool = False) -> None:
         _validate(value, self.identity)
         old = self.read()
         if initial:
@@ -230,20 +236,23 @@ class Journal:
                 pass
 
 
-class Driver(Protocol):
-    def prepare(self, step: dict) -> dict:
+class ResourceDriver(Protocol):
+    def prepare(self, step: Step) -> Proof:
         """Inspect only, returning the proof to persist BEFORE any mutation."""
 
-    def execute(self, step: dict, proof: dict) -> None:
+    def execute(self, step: Step, proof: Proof) -> None:
         """Perform one bounded operation using its already persisted intent."""
 
-    def verify(self, step: dict, proof: dict) -> None:
+    def verify(self, step: Step, proof: Proof) -> None:
         """Refuse unless the resource is exactly the one just requested."""
 
-    def undo(self, step: dict, proof: dict) -> None:
+    def undo(self, step: Step, proof: Proof) -> None:
         """Idempotently undo absent or proof-matching resources; refuse others."""
 
-    def health(self, value: dict) -> None:
+
+
+class Driver(ResourceDriver, Protocol):
+    def health(self, value: Transaction) -> None:
         """Check restored services; returning does not itself commit a restore."""
 
 
@@ -254,16 +263,16 @@ class Fence:
     Installers need only reject its no-follow presence, even without Python.
     """
 
-    def __init__(self, root: Path = Path("/"), *, uid: int = 0, gid: int = 0):
+    def __init__(self, root: Path = Path("/"), *, uid: int = 0, gid: int = 0) -> None:
         self.root, self.uid, self.gid = root, uid, gid
 
     @staticmethod
-    def _raw(identity, bindings):
+    def _raw(identity: str, bindings: Mapping[str, str]) -> bytes:
         return _canonical({"protocol": "sovagrid-host-restore-fence-v1", "id": identity,
                            "apply_review_sha256": bindings["apply_review_sha256"],
                            "resource_manifest_sha256": bindings["resource_manifest_sha256"]}) + b"\n"
 
-    def _read(self, parent, name):
+    def _read(self, parent: int, name: str) -> bytes | None:
         try:
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         except FileNotFoundError:
@@ -275,7 +284,7 @@ class Fence:
         finally:
             os.close(descriptor)
 
-    def require_absent(self):
+    def require_absent(self) -> None:
         parent, name = _safe_parent(self.root, str(FENCE), uid=self.uid)
         try:
             if self._read(parent, name) is not None:
@@ -283,7 +292,7 @@ class Fence:
         finally:
             os.close(parent)
 
-    def acquire(self, identity, bindings):
+    def acquire(self, identity: str, bindings: Mapping[str, str]) -> None:
         raw = self._raw(_id(identity), bindings)
         parent, name = _safe_parent(self.root, str(FENCE), uid=self.uid)
         temporary = FENCE.name + "." + identity + "." + uuid.uuid4().hex + ".tmp"
@@ -311,7 +320,7 @@ class Fence:
                 pass
             os.close(parent)
 
-    def release(self, identity, bindings):
+    def release(self, identity: str, bindings: Mapping[str, str]) -> None:
         parent, name = _safe_parent(self.root, str(FENCE), uid=self.uid)
         try:
             old = self._read(parent, name)
@@ -325,12 +334,12 @@ class Fence:
             os.close(parent)
 
 
-def _advance(journal: Journal, value: dict) -> None:
+def _advance(journal: Journal, value: Transaction) -> None:
     value["generation"] += 1
     journal.save(value)
 
 
-def _public(value: dict) -> dict:
+def _public(value: Transaction) -> ApplyStatus:
     return {"ok": value["phase"] == "committed",
             "protocol": PROTOCOL, "id": value["id"], "phase": value["phase"],
             "restored": value["phase"] == "committed",
@@ -345,7 +354,7 @@ def _public(value: dict) -> dict:
                                 if value["phase"] in ("committed", "rolled_back") else None)}
 
 
-def status(journal: Journal) -> dict:
+def status(journal: Journal) -> ApplyStatus:
     value = journal.read()
     if value is None:
         raise Refused("RESTORE_NOT_FOUND")
@@ -380,7 +389,7 @@ def _refuse_other_journals(journal: Journal) -> None:
             raise Refused("RESTORE_OTHER_IN_PROGRESS")
 
 
-def _recover(journal: Journal, driver: Driver, value: dict) -> dict:
+def _recover(journal: Journal, driver: Driver, value: Transaction) -> ApplyStatus:
     if value["phase"] in ("committed", "rolled_back"):
         return _public(value)
     value["phase"] = "rolling_back"
@@ -391,7 +400,7 @@ def _recover(journal: Journal, driver: Driver, value: dict) -> dict:
         step["state"] = "reverting"
         _advance(journal, value)
         try:
-            driver.undo(step, step["proof"])
+            driver.undo(step, cast("Proof", step["proof"]))
         except Exception:
             # Lower steps may own prerequisites of this changed resource.
             # Stop here: deleting those prerequisites would damage it too.
@@ -415,7 +424,7 @@ def _recover(journal: Journal, driver: Driver, value: dict) -> dict:
     return _public(value)
 
 
-def recover(journal: Journal, driver: Driver, *, fence: Fence | None = None) -> dict:
+def recover(journal: Journal, driver: Driver, *, fence: Fence | None = None) -> ApplyStatus:
     value = journal.read()
     if value is None:
         raise Refused("RESTORE_NOT_FOUND")
@@ -427,8 +436,8 @@ def recover(journal: Journal, driver: Driver, *, fence: Fence | None = None) -> 
     return result
 
 
-def run(journal: Journal, driver: Driver, bindings: dict, steps: list[dict], *,
-        fence: Fence | None = None) -> dict:
+def run(journal: Journal, driver: Driver, bindings: dict[str, str], steps: list[Step], *,
+        fence: Fence | None = None) -> ApplyStatus:
     """Execute a preflighted internal plan, persisting every effect's intent.
 
     This is not a public restore command: a production adapter must hold the
@@ -448,7 +457,7 @@ def run(journal: Journal, driver: Driver, bindings: dict, steps: list[dict], *,
     _refuse_other_journals(journal)
     if fence is not None:
         fence.require_absent()
-    value = {"protocol": PROTOCOL, "id": journal.identity, "bindings": bindings,
+    value: Transaction = {"protocol": PROTOCOL, "id": journal.identity, "bindings": bindings,
              "layout": "full", "phase": "prepared", "generation": 0,
              "steps": [{"index": index, "kind": step["kind"],
                         "resource": step["resource"], "desired": step["desired"],
@@ -538,7 +547,7 @@ def _safe_parent(root: Path, target: str, *, uid: int) -> tuple[int, str]:
         raise
 
 
-def tree_proof(parent_fd: int, name: str) -> dict:
+def tree_proof(parent_fd: int, name: str) -> TreeProof:
     """Hash file bytes and exact owners/modes, rejecting links and races.
 
     The root inode is recorded independently of the digest, so an equal-byte
@@ -566,7 +575,7 @@ def tree_proof(parent_fd: int, name: str) -> dict:
             count += 1
             if count > MAX_TREE_ENTRIES:
                 raise Refused("RESTORE_FILE_LIMIT")
-            entry = {"path": relative, "kind": "dir" if is_directory else "file",
+            entry: dict[str, object] = {"path": relative, "kind": "dir" if is_directory else "file",
                      "uid": info.st_uid, "gid": info.st_gid,
                      "mode": stat.S_IMODE(info.st_mode)}
             if is_directory:
@@ -616,10 +625,10 @@ class Publisher:
     recursively removes a live tree or unknown replacement.
     """
 
-    def __init__(self, root: Path, identity: str, targets: set[str], *, uid: int = 0):
+    def __init__(self, root: Path, identity: str, targets: set[str], *, uid: int = 0) -> None:
         self.root, self.identity, self.targets, self.uid = root, _id(identity), targets, uid
 
-    def _open(self, step: dict) -> tuple[int, str, str]:
+    def _open(self, step: Step) -> tuple[int, str, str]:
         if (step["kind"] != "publish" or step["resource"] not in self.targets or
                 set(step["desired"]) != {"shadow", "sha256"} or
                 not isinstance(step["desired"]["sha256"], str) or
@@ -640,12 +649,12 @@ class Publisher:
         except FileNotFoundError:
             return False
 
-    def _check_parent(self, descriptor: int, proof: dict) -> None:
+    def _check_parent(self, descriptor: int, proof: Proof) -> None:
         info = os.fstat(descriptor)
         if [info.st_dev, info.st_ino] != proof["parent"]:
             raise Refused("RESTORE_PARENT_CHANGED")
 
-    def prepare(self, step: dict) -> dict:
+    def prepare(self, step: Step) -> Proof:
         parent, name, shadow = self._open(step)
         try:
             if self._exists(parent, name):
@@ -658,7 +667,7 @@ class Publisher:
         finally:
             os.close(parent)
 
-    def execute(self, step: dict, proof: dict) -> None:
+    def execute(self, step: Step, proof: Proof) -> None:
         parent, name, shadow = self._open(step)
         try:
             self._check_parent(parent, proof)
@@ -669,7 +678,7 @@ class Publisher:
         finally:
             os.close(parent)
 
-    def verify(self, step: dict, proof: dict) -> None:
+    def verify(self, step: Step, proof: Proof) -> None:
         parent, name, _shadow = self._open(step)
         try:
             self._check_parent(parent, proof)
@@ -678,7 +687,7 @@ class Publisher:
         finally:
             os.close(parent)
 
-    def undo(self, step: dict, proof: dict) -> None:
+    def undo(self, step: Step, proof: Proof) -> None:
         parent, name, shadow = self._open(step)
         try:
             self._check_parent(parent, proof)
@@ -712,26 +721,26 @@ class Identities:
              "sovagrid": (None, "/var/lib/sovagrid-agent")}
     GROUPS = frozenset((*USERS, "sovagrid-web-agent"))
 
-    def __init__(self, identity: str):
+    def __init__(self, identity: str) -> None:
         self.identity = _id(identity)
         self.comment = "SovaGrid restore " + self.identity
 
     @staticmethod
-    def _named_user(name):
+    def _named_user(name: str) -> pwd.struct_passwd | None:
         try:
             return pwd.getpwnam(name)
         except KeyError:
             return None
 
     @staticmethod
-    def _named_group(name):
+    def _named_group(name: str) -> grp.struct_group | None:
         try:
             return grp.getgrnam(name)
         except KeyError:
             return None
 
     @staticmethod
-    def _locked_password(filename, name, *, group=False):
+    def _locked_password(filename: str, name: str, *, group: bool = False) -> bool:
         """Do not delete an account/group whose password or admins changed."""
         descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
@@ -755,7 +764,7 @@ class Identities:
                 (not group or rows[0][2:] == ["", ""]))
 
     @staticmethod
-    def _command(args):
+    def _command(args: list[str]) -> None:
         try:
             result = subprocess.run(args, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -766,7 +775,7 @@ class Identities:
         if result.returncode:
             raise Refused("RESTORE_IDENTITY_FAILED")
 
-    def _desired(self, step):
+    def _desired(self, step: Step) -> tuple[str, Desired]:
         name, desired = step["resource"], step["desired"]
         if step["kind"] == "group":
             if (name not in self.GROUPS or set(desired) != {"gid"} or
@@ -786,12 +795,12 @@ class Identities:
             raise Refused("INVALID_RESTORE_IDENTITY")
         return name, desired
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         name, desired = self._desired(step)
         if step["kind"] == "group":
-            named = self._named_group(name)
+            named: pwd.struct_passwd | grp.struct_group | None = self._named_group(name)
             try:
-                numbered = grp.getgrgid(desired["gid"])
+                numbered: pwd.struct_passwd | grp.struct_group | None = grp.getgrgid(desired["gid"])
             except KeyError:
                 numbered = None
         else:
@@ -807,7 +816,7 @@ class Identities:
             raise Refused("RESTORE_IDENTITY_EXISTS")
         return {"absent": True, "marker": self.comment}
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         name, desired = self._desired(step)
         if proof != {"absent": True, "marker": self.comment}:
             raise Refused("INVALID_RESTORE_PROOF")
@@ -826,7 +835,7 @@ class Identities:
                 args += ["--groups", "systemd-journal"]
             self._command([*args, name])
 
-    def _matches(self, step):
+    def _matches(self, step: Step) -> bool:
         name, desired = self._desired(step)
         if step["kind"] == "group":
             group = self._named_group(name)
@@ -848,11 +857,11 @@ class Identities:
                 set(os.getgrouplist(name, desired["gid"])) == expected_groups and
                 self._locked_password("/etc/shadow", name))
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         if proof != {"absent": True, "marker": self.comment} or not self._matches(step):
             raise Refused("RESTORE_IDENTITY_CHANGED")
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         name, desired = self._desired(step)
         existing = (self._named_group(name) if step["kind"] == "group" else
                     self._named_user(name))
@@ -877,16 +886,16 @@ class Images:
     SERVICES = frozenset(("hub", "web", "ssh-gateway"))
     CONFIG = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
-    def __init__(self, inputs: Any):
+    def __init__(self, inputs: Inputs) -> None:
         self.inputs = inputs
-        self._converted_cache = None
+        self._converted_cache: tuple[tuple[tuple[str, str], ...], dict[str, list[str]]] | None = None
 
     @staticmethod
-    def _environment():
+    def _environment() -> dict[str, str]:
         # A user's Docker context/config must never redirect restore operations.
         return {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 
-    def _capture(self, args):
+    def _capture(self, args: list[str]) -> str:
         try:
             result = subprocess.run([*self.DOCKER, *args], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -900,7 +909,7 @@ class Images:
         except UnicodeError as exc:
             raise Refused("RESTORE_DOCKER_UNAVAILABLE") from exc
 
-    def _desired(self, step):
+    def _desired(self, step: Step) -> dict[str, ImageDesired]:
         if (step["kind"] != "images" or step["resource"] != "sovagrid-compose-images" or
                 set(step["desired"]) != {"services"}):
             raise Refused("INVALID_RESTORE_IMAGES")
@@ -928,7 +937,7 @@ class Images:
             raise Refused("RESTORE_IMAGE_RECEIPT_MISMATCH")
         return services
 
-    def _tags(self):
+    def _tags(self) -> dict[str, str]:
         raw = self._capture(["image", "ls", "--no-trunc", "--format",
                              "{{.Repository}}:{{.Tag}}|{{.ID}}"])
         found = {}
@@ -942,14 +951,14 @@ class Images:
                 found[tag] = image
         return found
 
-    def _inventory(self):
+    def _inventory(self) -> list[str]:
         values = self._capture(["image", "ls", "--all", "--no-trunc", "--quiet"]).splitlines()
         if (any(self.CONFIG.fullmatch(value) is None for value in values) or
                 len(set(values)) > 96):
             raise Refused("RESTORE_IMAGE_INVENTORY_LIMIT")
         return sorted({value[7:] for value in values})
 
-    def _proof(self, proof, services):
+    def _proof(self, proof: Proof, services: dict[str, ImageDesired]) -> None:
         if (not isinstance(proof, dict) or set(proof) != {"absent", "services", "preexisting_ids"} or
                 proof["absent"] is not True or proof["services"] != services or
                 not isinstance(proof["preexisting_ids"], list) or len(proof["preexisting_ids"]) > 96 or
@@ -958,7 +967,7 @@ class Images:
                 len(_canonical(proof)) > MAX_PROOF):
             raise Refused("INVALID_RESTORE_PROOF")
 
-    def _scratch(self):
+    def _scratch(self) -> int:
         """An anonymous file cannot survive process death or replace any path."""
         if not getattr(os, "O_TMPFILE", 0):
             raise Refused("RESTORE_IMAGE_REEXPORT_UNAVAILABLE")
@@ -979,7 +988,7 @@ class Images:
             os.close(fd)
             raise
 
-    def _space(self):
+    def _space(self) -> None:
         try:
             info = os.fstatvfs(self.inputs.stage_fd)
         except OSError as exc:
@@ -987,7 +996,7 @@ class Images:
         if info.f_bavail * info.f_frsize < self.inputs.exporter.MAX_IMAGE_BYTES + self.inputs.exporter.MIN_FREE:
             raise Refused("RESTORE_DISK_SPACE")
 
-    def _converted_ids(self):
+    def _converted_ids(self) -> dict[str, list[str]]:
         tags = self._tags()
         key = tuple(sorted(tags.items()))
         if self._converted_cache is not None and self._converted_cache[0] == key:
@@ -1003,7 +1012,9 @@ class Images:
             deadline = time.monotonic() + exporter.MAX_IMAGE_SECONDS
             exporter._save_images(["sovagrid-" + name + ":local" for name in sorted(services)],
                                   descriptor, descriptor, deadline=deadline)
-            exported, platforms, runtime_ids = {}, {}, {}
+            exported: dict[str, str] = {}
+            platforms: dict[str, ImagePlatform] = {}
+            runtime_ids: dict[str, list[str]] = {}
             exporter._inspect_image_tar(descriptor, services, deadline=deadline,
                 source_rootfs={name: self.inputs.images["rootfs_sha256"][name] for name in services},
                 exported_configs=exported, platforms=platforms, runtime_ids=runtime_ids)
@@ -1019,7 +1030,7 @@ class Images:
         self._converted_cache = key, runtime_ids
         return runtime_ids
 
-    def _check(self, service, desired):
+    def _check(self, service: str, desired: ImageDesired) -> str:
         tag = "sovagrid-" + service + ":local"
         projection = '{"id":{{json .Id}},"os":{{json .Os}},"arch":{{json .Architecture}},"layers":{{json .RootFS.Layers}}}'
         try:
@@ -1037,9 +1048,9 @@ class Images:
             raise Refused("RESTORE_IMAGE_CHANGED")
         if value.get("id") not in desired["runtime_ids"] and value.get("id") not in self._converted_ids().get(service, []):
             raise Refused("RESTORE_IMAGE_CHANGED")
-        return value["id"]
+        return cast(str, value["id"])
 
-    def resolved(self, services):
+    def resolved(self, services: dict[str, ImageDesired]) -> dict[str, str]:
         """Return runnable daemon IDs after verifying their archive DAG binding."""
         tags = self._tags()
         if set(tags) != {"sovagrid-" + service + ":local" for service in services}:
@@ -1052,7 +1063,7 @@ class Images:
             result[service] = identity
         return result
 
-    def _owned_references(self, identity, tag):
+    def _owned_references(self, identity: str, tag: str) -> None:
         projection = '{"id":{{json .Id}},"tags":{{json .RepoTags}},"digests":{{json .RepoDigests}}}'
         try:
             value = json.loads(self._capture(["image", "inspect", "--format", projection, identity]),
@@ -1074,7 +1085,7 @@ class Images:
                           "--format", "{{.ID}}"]):
             raise Refused("RESTORE_IMAGE_IN_USE")
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         services = self._desired(step)
         self.inputs.unchanged()
         if self._tags():
@@ -1082,11 +1093,11 @@ class Images:
         self._space()
         descriptor = self._scratch()
         os.close(descriptor)
-        proof = {"absent": True, "services": services, "preexisting_ids": self._inventory()}
+        proof: Proof = {"absent": True, "services": services, "preexisting_ids": self._inventory()}
         self._proof(proof, services)
         return proof
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         services = self._desired(step)
         self._proof(proof, services)
         if self.prepare(step) != proof:
@@ -1102,12 +1113,12 @@ class Images:
         if result.returncode:
             raise Refused("RESTORE_IMAGE_LOAD_FAILED")
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         services = self._desired(step)
         self._proof(proof, services)
         self.resolved(services)
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         services = self._desired(step)
         self._proof(proof, services)
         tags = self._tags()
@@ -1156,10 +1167,10 @@ class Services:
                   "/run/systemd/generator", "/usr/local/lib/systemd/system",
                   "/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/generator.late")
 
-    def __init__(self, root: Path, states: dict, *, uid: int = 0, gid: int = 0):
+    def __init__(self, root: Path, states: dict[str, UnitState], *, uid: int = 0, gid: int = 0) -> None:
         self.root, self.states, self.uid, self.gid = root, states, uid, gid
 
-    def _command(self, args, *, accepted=(0,)):
+    def _command(self, args: list[str], *, accepted: tuple[int, ...] = (0,)) -> str:
         try:
             result = subprocess.run([self.SYSTEMCTL, "--no-pager", *args],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1174,7 +1185,7 @@ class Services:
         except UnicodeError as exc:
             raise Refused("RESTORE_SYSTEMD_FAILED") from exc
 
-    def _unit(self, step):
+    def _unit(self, step: Step) -> tuple[str, bytes]:
         unit, desired = step["resource"], step["desired"]
         state = self.states.get(unit)
         if (not isinstance(unit, str) or re.fullmatch(
@@ -1213,7 +1224,7 @@ class Services:
             os.close(parent)
         return unit, bytes(raw)
 
-    def _targets(self, raw):
+    def _targets(self, raw: bytes) -> list[str]:
         try:
             text = raw.decode("utf-8")
         except UnicodeError as exc:
@@ -1236,12 +1247,12 @@ class Services:
             raise Refused("RESTORE_ENABLEMENT_UNSUPPORTED")
         return sorted(targets)
 
-    def _link_parent(self, unit, target):
+    def _link_parent(self, unit: str, target: str) -> tuple[int, str]:
         return _safe_parent(self.root, "/etc/systemd/system/" + target + ".wants/" + unit,
                             uid=self.uid)
 
-    def _links(self, unit, targets):
-        result = []
+    def _links(self, unit: str, targets: list[str]) -> list[EnablementLink]:
+        result: list[EnablementLink] = []
         for target in targets:
             parent, name = self._link_parent(unit, target)
             try:
@@ -1260,13 +1271,13 @@ class Services:
                 os.close(parent)
         return result
 
-    def _active(self, unit):
+    def _active(self, unit: str) -> bool:
         value = self._command(["is-active", unit], accepted=(0, 3, 4))
         if value not in ("active", "inactive", "failed", "unknown"):
             raise Refused("RESTORE_UNIT_STATE_CHANGED")
         return value == "active"
 
-    def _fragment(self, unit):
+    def _fragment(self, unit: str) -> None:
         value = self._command(["show", "--property=FragmentPath", "--value", unit])
         if value != "/etc/systemd/system/" + unit:
             raise Refused("RESTORE_UNIT_CHANGED")
@@ -1274,16 +1285,16 @@ class Services:
             raise Refused("RESTORE_UNIT_OVERRIDE_PRESENT")
         self.audit(unit, allowed=self._declared_links(unit))
 
-    def _declared_links(self, unit):
+    def _declared_links(self, unit: str) -> set[str]:
         state = self.states[unit]
         if state["enablement"] != "enabled":
             return set()
-        step = {"kind": "enablement", "resource": unit,
+        step: Step = {"kind": "enablement", "resource": unit,
                 "desired": {"state": state["enablement"], "sha256": state["sha256"]}}
         _unit, raw = self._unit(step)
         return {"/etc/systemd/system/" + target + ".wants/" + unit for target in self._targets(raw)}
 
-    def audit(self, unit, *, allowed=frozenset()):
+    def audit(self, unit: str, *, allowed: set[str] | frozenset[str] = frozenset()) -> None:
         """Read the complete standard unit graph; never adopt foreign routes.
 
         Check full, dash-prefix and type-wide drop-ins before daemon-reload as
@@ -1341,7 +1352,7 @@ class Services:
                             child.lstat().st_uid != self.uid or os.readlink(child) != "../" + unit):
                         raise Refused("RESTORE_ENABLEMENT_CHANGED")
 
-    def _runtime_absence(self, unit):
+    def _runtime_absence(self, unit: str) -> None:
         if unit != "sovagrid-agent.service":
             return
         parent, name = _safe_parent(self.root, "/run/sovagrid-agent-control", uid=self.uid)
@@ -1354,7 +1365,7 @@ class Services:
         finally:
             os.close(parent)
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         unit, raw = self._unit(step)
         self._fragment(unit)
         if step["kind"] == "service":
@@ -1371,7 +1382,7 @@ class Services:
             raise Refused("RESTORE_ENABLEMENT_CHANGED")
         return {"links": links, "sha256": step["desired"]["sha256"]}
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         unit, raw = self._unit(step)
         self._fragment(unit)
         if step["kind"] == "service":
@@ -1396,7 +1407,7 @@ class Services:
             finally:
                 os.close(parent)
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         unit, raw = self._unit(step)
         self._fragment(unit)
         if step["kind"] == "service":
@@ -1412,7 +1423,7 @@ class Services:
         if observed != step["desired"]["state"]:
             raise Refused("RESTORE_ENABLEMENT_CHANGED")
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         unit, raw = self._unit(step)
         self._fragment(unit)
         if step["kind"] == "service":
@@ -1448,7 +1459,7 @@ class Services:
 
 
 @contextmanager
-def transaction_locks(restore: Any, *, images: bool = False):
+def transaction_locks(restore: Any, *, images: bool = False) -> Iterator[tuple[int, Any]]:
     """Installation -> staging -> image export, retained through the caller.
 
     Recovery only needs installation/staging locks: original archives may no
@@ -1489,7 +1500,7 @@ def transaction_locks(restore: Any, *, images: bool = False):
         yield stage_fd, exporter
 
 
-def _read_private_fd(descriptor: int, *, maximum: int, uid: int, gid: int) -> tuple[bytes, tuple]:
+def _read_private_fd(descriptor: int, *, maximum: int, uid: int, gid: int) -> tuple[bytes, tuple[int, ...]]:
     before = os.fstat(descriptor)
     _private(before, directory=False, uid=uid, gid=gid)
     if before.st_size > maximum:
@@ -1511,7 +1522,7 @@ def _atomic_replacement(directory_fd: int, name: str, before: os.stat_result,
     # Unlink changes ctime/nlink on an otherwise immutable held inode. Every
     # other ownership/content observation must agree; an in-place write,
     # permission change or a still-linked/hardlinked old file is not a retry.
-    def stable(info):
+    def stable(info: os.stat_result) -> tuple[int, ...]:
         return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
                 info.st_size, info.st_mtime_ns)
     if (before.st_nlink not in (0, 1) or after.st_nlink != 0 or
@@ -1528,7 +1539,7 @@ def _atomic_replacement(directory_fd: int, name: str, before: os.stat_result,
 
 def _read_atomic_private_at(directory_fd: int, name: str, *, maximum: int, uid: int, gid: int,
                             changed_code: str = "RESTORE_INPUT_CHANGED",
-                            limit_code: str = "RESTORE_INPUT_LIMIT") -> tuple[bytes, tuple]:
+                            limit_code: str = "RESTORE_INPUT_LIMIT") -> tuple[bytes, tuple[int, ...]]:
     """Read current atomic JSON; never accept bytes from a detected old inode."""
     for attempt in range(4):
         try:
@@ -1583,11 +1594,12 @@ def _read_atomic_private_at(directory_fd: int, name: str, *, maximum: int, uid: 
 
 
 class Inputs:
+    public_preview: ApplyPreview
     """Verified FDs retained from final preflight until commit or rollback."""
 
     def __init__(self, restore: Any, identity: str, stage_fd: int, exporter: Any,
-                 host_fd: int, host: dict, images_fd: int, images: dict,
-                 metadata: dict[str, tuple[int, bytes, tuple]], preview: dict):
+                 host_fd: int, host: ArchiveManifest, images_fd: int, images: ImageManifest,
+                 metadata: dict[str, tuple[int, bytes, tuple[int, ...]]], preview: ApplyPreview) -> None:
         self.restore, self.identity, self.stage_fd = restore, identity, stage_fd
         self.exporter, self.host_fd, self.host = exporter, host_fd, host
         self.images_fd, self.images, self.metadata = images_fd, images, metadata
@@ -1596,9 +1608,9 @@ class Inputs:
         self.host_fingerprint = _fingerprint(os.fstat(host_fd))
         self.images_fingerprint = _fingerprint(os.fstat(images_fd))
         self.stage_fingerprint = (os.fstat(stage_fd).st_dev, os.fstat(stage_fd).st_ino)
-        self.platforms = {}
-        self.runtime_ids = {}
-        exported = {}
+        self.platforms: dict[str, ImagePlatform] = {}
+        self.runtime_ids: dict[str, list[str]] = {}
+        exported: dict[str, str] = {}
         count = exporter._inspect_image_tar(
             images_fd, images["images"], deadline=time.monotonic() + 1200,
             platforms=self.platforms, source_rootfs=images["rootfs_sha256"],
@@ -1650,7 +1662,7 @@ class Inputs:
 
 @contextmanager
 def held_inputs(restore: Any, identity: str, expected_apply_review_sha256: str | None, *,
-                _for_preview: bool = False):
+                _for_preview: bool = False) -> Iterator[Inputs]:
     """Recheck a full v2 pair under locks and pin all five transferred files.
 
     No user, live directory, image, container, or service is changed. Consumers
@@ -1756,16 +1768,16 @@ def held_inputs(restore: Any, identity: str, expected_apply_review_sha256: str |
         yield retained
 
 
-def _full_preview(base, plan, blockers, *, attempt_revision=None):
+def _full_preview(base: ApplyPreview, plan: ResourcePlan | None, blockers: list[str], *, attempt_revision: str | None = None) -> ApplyPreview:
     physical = list(dict.fromkeys(blockers))
     resource = None if plan is None else plan["bindings"]["resource_manifest_sha256"]
-    policy = {"queued_jobs": "cancel", "telegram_confirmations": "cancel", "vpn": "restore_configuration_down",
+    policy: dict[str, str | bool] = {"queued_jobs": "cancel", "telegram_confirmations": "cancel", "vpn": "restore_configuration_down",
               "public_address_override": False, "layout": "full", "receipt": "v2"}
     review = {"protocol": "sovagrid-portable-restore-apply-review-v2",
               "base_review_sha256": base["apply_review_sha256"], "resource_manifest_sha256": resource,
               "backend_supported": APPLY_ENABLED, "policy": policy, "blockers": physical,
               "attempt_revision": attempt_revision}
-    return {**base, "protocol": review["protocol"], "backend_supported": APPLY_ENABLED,
+    return {**base, "protocol": cast(str, review["protocol"]), "backend_supported": APPLY_ENABLED,
             "target_ready": not physical, "apply_available": APPLY_ENABLED and not physical,
             "resource_manifest_sha256": resource, "policy": policy,
             "attempt_revision": attempt_revision,
@@ -1773,7 +1785,7 @@ def _full_preview(base, plan, blockers, *, attempt_revision=None):
             "apply_review_sha256": hashlib.sha256(_canonical(review)).hexdigest()}
 
 
-def preview_host(restore, identity):
+def preview_host(restore: Any, identity: str) -> ApplyPreview:
     restore._require_root()
     identity = _id(identity)
     try:
@@ -1814,11 +1826,11 @@ def _resource_root(path: str) -> str:
     raise Refused("INVALID_RESTORE_PATH")
 
 
-def _resource_digest(entries: dict[str, dict]) -> str:
+def _resource_digest(entries: dict[str, ResourceEntry]) -> str:
     """The same closed traversal/metadata digest used by tree_proof()."""
     if "" not in entries:
         raise Refused("INVALID_RESTORE_RESOURCE_PLAN")
-    children = {}
+    children: dict[str, list[str]] = {}
     for relative in entries:
         if not relative:
             continue
@@ -1828,7 +1840,7 @@ def _resource_digest(entries: dict[str, dict]) -> str:
         children.setdefault(parent, []).append(relative)
     digest = hashlib.sha256()
 
-    def visit(relative):
+    def visit(relative: str) -> None:
         source = entries[relative]
         value = {"path": relative, "kind": source["kind"], "uid": source["uid"],
                  "gid": source["gid"], "mode": source["mode"]}
@@ -1853,7 +1865,7 @@ def _unused_agent_uid() -> int:
     raise Refused("RESTORE_AGENT_UID_UNAVAILABLE")
 
 
-def _staged_json(inputs: Inputs, absolute: str, maximum: int) -> dict:
+def _staged_json(inputs: Inputs, absolute: str, maximum: int) -> dict[str, object]:
     descriptor = inputs.restore.backup._safe_open(
         inputs.restore.STAGING / inputs.identity / absolute.lstrip("/"))
     try:
@@ -1870,7 +1882,7 @@ def _staged_json(inputs: Inputs, absolute: str, maximum: int) -> dict:
         os.close(descriptor)
 
 
-def _public_target_check(inputs: Inputs, present: set[str]) -> dict | None:
+def _public_target_check(inputs: Inputs, present: set[str]) -> PublicConfig | None:
     if "/etc/sovagrid/public-web/state.json" not in present:
         return None
     # Validate generation files against the sealed stage before checking live
@@ -1885,7 +1897,7 @@ def _public_target_check(inputs: Inputs, present: set[str]) -> dict | None:
         public.address_check(state["config"])
         if state["config"]["acme_environment"] != "production":
             raise Refused("RESTORE_PUBLIC_STAGING_UNSUPPORTED")
-        return state["config"]
+        return cast("PublicConfig", state["config"])
     except helper.PublicWebError as exc:
         raise Refused("PUBLIC_ENDPOINT_MISMATCH" if exc.code in (
             "ADDRESS_NOT_LOCAL", "IPV6_UNAVAILABLE") else
@@ -1918,7 +1930,7 @@ def _dependencies_check(present: set[str]) -> None:
             raise Refused("RESTORE_DEPENDENCIES_REQUIRED")
 
 
-def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
+def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> ResourcePlan:
     """Derive live metadata and runtime resources from the held verified tar.
 
     This function is read-only. In particular, stage parents' root:root0700
@@ -1961,8 +1973,8 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
             raise Refused("RESTORE_IDENTITY_EXISTS")
     if "sovagrid-journal" in users and Identities._named_group("systemd-journal") is None:
         raise Refused("RESTORE_JOURNAL_GROUP_UNAVAILABLE")
-    resources = {}
-    present = set()
+    resources: dict[str, dict[str, ResourceEntry]] = {}
+    present: set[str] = set()
     deadline = time.monotonic() + 600
     total_bytes = 0
     os.lseek(inputs.host_fd, 0, os.SEEK_SET)
@@ -1982,8 +1994,8 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
                 entries = resources.setdefault(root, {})
                 if relative in entries:
                     raise Refused("INVALID_RESTORE_RESOURCE_PLAN")
-                value = {"kind": "dir" if directory else "file", "uid": member.uid,
-                         "gid": member.gid, "mode": member.mode, "mtime": member.mtime}
+                entry_metadata: ResourceEntry = {"kind": "dir" if directory else "file", "uid": member.uid,
+                         "gid": member.gid, "mode": member.mode, "mtime": cast(int, member.mtime)}
                 if not directory:
                     reader = archive.extractfile(member)
                     if reader is None:
@@ -2001,8 +2013,8 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
                         digest.update(block)
                     if size != member.size:
                         raise Refused("RESTORE_INPUT_CHANGED")
-                    value.update(size=size, sha256=digest.hexdigest(), source=path)
-                entries[relative] = value
+                    entry_metadata.update({"size": size, "sha256": digest.hexdigest(), "source": path})
+                entries[relative] = entry_metadata
                 present.add(path)
     for root, entries in resources.items():
         if "" in entries:
@@ -2023,8 +2035,8 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
         "": {"kind": "dir", "uid": agent["uid"], "gid": agent["gid"],
              "mode": 0o700, "mtime": 0}}
     if config.get("allow_file_manager") is True:
-        resources["/var/lib/sovagrid-agent"]["files"] = dict(
-            resources["/var/lib/sovagrid-agent"][""])
+        resources["/var/lib/sovagrid-agent"]["files"] = cast("ResourceEntry", dict(
+            resources["/var/lib/sovagrid-agent"][""]))
     if "/etc/sovagrid/.terminal-unit-managed-by-run-sh" in present:
         if "sovagrid-shell" not in users:
             raise Refused("RESTORE_TERMINAL_IDENTITY_MISSING")
@@ -2032,7 +2044,7 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
             "": {"kind": "dir", "uid": 10003, "gid": 10003, "mode": 0o700, "mtime": 0}}
     receipt = json.loads(inputs.metadata["portable_receipt"][1], object_pairs_hook=_unique)
     states = receipt["unit_states"]
-    workspaces = []
+    workspaces: list[str] = []
     if "sovagrid-hub-backup-control.service" in states:
         # These empty installer workspaces are intentionally outside the
         # archive. The restored broker nevertheless requires their exact RW
@@ -2078,8 +2090,8 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
     after = sorted(name for name in selected if name not in before and not name.endswith(".timer"))
     timers = sorted(name for name in selected if name.endswith(".timer"))
     parents = set()
-    planned = []
-    filesystem_bytes = {}
+    planned: list[Resource] = []
+    filesystem_bytes: dict[int, int] = {}
     for index, (root, entries) in enumerate(sorted(resources.items())):
         parent = str(PurePosixPath(root).parent)
         # Standard parent directories are read-only prerequisites for now;
@@ -2155,7 +2167,7 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
         planned.append({"target": target,
                         "shadow": ".sovagrid-restore-" + inputs.identity + "-" + str(len(planned)),
                         "sha256": _resource_digest(entries), "entries": entries})
-    plan = {"protocol": "sovagrid-portable-restore-resources-v1", "id": inputs.identity,
+    plan = cast("ResourcePlan", {"protocol": "sovagrid-portable-restore-resources-v1", "id": inputs.identity,
             "layout": "full", "identities": {"groups": groups, "users": users},
             "resources": planned, "parents": sorted(parents), "unit_states": states,
             "runtime_absent_paths": sorted(runtime_paths),
@@ -2166,7 +2178,7 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
                                   "rootfs_sha256": inputs.images["rootfs_sha256"][service],
                                   "platform": inputs.platforms[service],
                                   "runtime_ids": inputs.runtime_ids[service]}
-                       for service, digest in inputs.images["exported_configs"].items()}}
+                       for service, digest in inputs.images["exported_configs"].items()}})
     if len(_canonical(plan)) > 8 * 1024**2 or len(planned) > 100:
         raise Refused("RESTORE_RESOURCE_PLAN_LIMIT")
     inputs.unchanged()
@@ -2175,7 +2187,7 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> dict:
     return plan
 
 
-def host_status(restore: Any, identity: str) -> dict:
+def host_status(restore: Any, identity: str) -> ApplyStatus:
     """Read the atomic journal while a worker holds its mutation locks."""
     restore._require_root()
     identity = _id(identity)
@@ -2190,11 +2202,11 @@ def host_status(restore: Any, identity: str) -> dict:
         os.close(stage_fd)
 
 
-def _host_runtime(restore):
+def _host_runtime(restore: Any) -> Any:
     return restore._sibling("portable_restore_runtime.py", "_sovagrid_restore_runtime")
 
 
-def recover_host(restore: Any, identity: str) -> dict:
+def recover_host(restore: Any, identity: str) -> ApplyStatus:
     """Recover journal-owned effects; never repeat forward installation steps."""
     restore._require_root()
     identity = _id(identity)
@@ -2213,17 +2225,17 @@ def recover_host(restore: Any, identity: str) -> dict:
         return result
 
 
-def host_retry_status(restore: Any, identity: str) -> dict | None:
+def host_retry_status(restore: Any, identity: str) -> dict[str, object] | None:
     helper = restore._sibling("portable_restore_retry.py", "_sovagrid_portable_restore_retry_status")
-    return helper.inspect(restore, sys.modules[__name__], identity)
+    return cast(dict[str, object] | None, helper.inspect(restore, sys.modules[__name__], identity))
 
 
-def retry_host(restore: Any, identity: str, expected_terminal_sha256: str) -> dict:
+def retry_host(restore: Any, identity: str, expected_terminal_sha256: str) -> dict[str, object]:
     helper = restore._sibling("portable_restore_retry.py", "_sovagrid_portable_restore_retry")
-    return helper.retry(restore, sys.modules[__name__], identity, expected_terminal_sha256)
+    return cast(dict[str, object], helper.retry(restore, sys.modules[__name__], identity, expected_terminal_sha256))
 
 
-def _apply_host_checked(restore: Any, identity: str, expected_apply_review_sha256: str) -> dict:
+def _apply_host_checked(restore: Any, identity: str, expected_apply_review_sha256: str) -> ApplyStatus:
     """Run the verified transaction after the public capability check."""
     restore._require_root()
     identity = _id(identity)
@@ -2262,7 +2274,7 @@ def _apply_host_checked(restore: Any, identity: str, expected_apply_review_sha25
         return result
 
 
-def apply_host(restore: Any, identity: str, expected_apply_review_sha256: str) -> dict:
+def apply_host(restore: Any, identity: str, expected_apply_review_sha256: str) -> ApplyStatus:
     restore._require_root()
     _id(identity)
     if not APPLY_ENABLED:

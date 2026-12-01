@@ -17,7 +17,10 @@ import re
 import stat
 import time
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from deploy.portable_restore_types import Proof, Resource, ResourceEntry, Step
 
 
 PARENTS = frozenset(("/usr/local/libexec",
@@ -30,8 +33,8 @@ PARENTS = frozenset(("/usr/local/libexec",
 
 
 class Shadows:
-    def __init__(self, restore: Any, core: Any, identity: str, resources: list[dict], *,
-                 uid: int = 0, gid: int = 0):
+    def __init__(self, restore: Any, core: Any, identity: str, resources: list[Resource], *,
+                 uid: int = 0, gid: int = 0) -> None:
         self.restore, self.core, self.identity = restore, core, core._id(identity)
         self.uid, self.gid = uid, gid
         self.resources = {resource["target"]: resource for resource in resources}
@@ -50,7 +53,7 @@ class Shadows:
                         "/" + relative if relative else ""):
                     raise core.Refused("INVALID_RESTORE_RESOURCE_PLAN")
 
-    def _open(self, step):
+    def _open(self, step: Step) -> tuple[int, str, Resource]:
         resource = self.resources.get(step["resource"])
         if (step["kind"] != "shadow" or resource is None or step["desired"] != {
                 "shadow": resource["shadow"], "sha256": resource["sha256"]} or
@@ -60,30 +63,30 @@ class Shadows:
         parent, name = self.core._safe_parent(self.restore.backup.ROOT, resource["target"], uid=self.uid)
         return parent, name, resource
 
-    def _marker(self, resource, proof):
+    def _marker(self, resource: Resource, proof: Proof) -> bytes:
         if (not isinstance(proof, dict) or set(proof) != {"parent", "nonce", "sha256"} or
                 not isinstance(proof["nonce"], str) or
                 self.core.ID.fullmatch(proof["nonce"]) is None or
                 proof["sha256"] != resource["sha256"]):
             raise self.core.Refused("INVALID_RESTORE_PROOF")
-        return self.core._canonical({"protocol": "sovagrid-restore-shadow-owner-v1",
+        return cast(bytes, self.core._canonical({"protocol": "sovagrid-restore-shadow-owner-v1",
                                      "id": self.identity, "nonce": proof["nonce"],
                                      "target": resource["target"],
-                                     "sha256": resource["sha256"]}) + b"\n"
+                                     "sha256": resource["sha256"]}) + b"\n")
 
-    def _parent(self, descriptor, proof):
+    def _parent(self, descriptor: int, proof: Proof) -> None:
         info = os.fstat(descriptor)
         if [info.st_dev, info.st_ino] != proof["parent"]:
             raise self.core.Refused("RESTORE_PARENT_CHANGED")
 
     @staticmethod
-    def _exists(parent, name):
+    def _exists(parent: int, name: str) -> os.stat_result | None:
         try:
             return os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return None
 
-    def _read_owner(self, parent, name, expected, *, partial=False):
+    def _read_owner(self, parent: int, name: str, expected: bytes, *, partial: bool = False) -> None:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         try:
             raw, _before = self.core._read_private_fd(descriptor, maximum=4096,
@@ -93,7 +96,7 @@ class Shadows:
         finally:
             os.close(descriptor)
 
-    def prepare(self, step):
+    def prepare(self, step: Step) -> Proof:
         parent, name, resource = self._open(step)
         try:
             if any(self._exists(parent, item) is not None for item in (
@@ -105,7 +108,7 @@ class Shadows:
         finally:
             os.close(parent)
 
-    def _source(self, entry):
+    def _source(self, entry: ResourceEntry) -> tuple[int, tuple[int, ...]]:
         descriptor = self.restore.backup._safe_open(
             self.restore.STAGING / self.identity / entry["source"].lstrip("/"))
         try:
@@ -118,7 +121,7 @@ class Shadows:
             os.close(descriptor)
             raise
 
-    def _relative(self, root_fd, relative, *, directory=False):
+    def _relative(self, root_fd: int, relative: str, *, directory: bool = False) -> int:
         if not relative:
             return os.dup(root_fd)
         parts = relative.split("/")
@@ -135,13 +138,13 @@ class Shadows:
             os.close(descriptor)
             raise
 
-    def _metadata(self, descriptor, entry):
+    def _metadata(self, descriptor: int, entry: ResourceEntry) -> None:
         os.fchown(descriptor, entry["uid"], entry["gid"])
         os.fchmod(descriptor, entry["mode"])
         os.utime(descriptor, ns=(entry["mtime"] * 10**9, entry["mtime"] * 10**9))
         os.fsync(descriptor)
 
-    def _copy(self, destination, entry):
+    def _copy(self, destination: int, entry: ResourceEntry) -> None:
         source, before = self._source(entry)
         digest, count = hashlib.sha256(), 0
         deadline = time.monotonic() + 600
@@ -164,7 +167,7 @@ class Shadows:
         finally:
             os.close(source)
 
-    def execute(self, step, proof):
+    def execute(self, step: Step, proof: Proof) -> None:
         parent, _name, resource = self._open(step)
         temporary = resource["shadow"] + ".owner.tmp" + proof["nonce"]
         owner = resource["shadow"] + ".owner"
@@ -230,7 +233,7 @@ class Shadows:
         finally:
             os.close(parent)
 
-    def verify(self, step, proof):
+    def verify(self, step: Step, proof: Proof) -> None:
         parent, _name, resource = self._open(step)
         try:
             self._parent(parent, proof)
@@ -240,7 +243,7 @@ class Shadows:
         finally:
             os.close(parent)
 
-    def _prefix(self, descriptor, entry):
+    def _prefix(self, descriptor: int, entry: ResourceEntry) -> None:
         before = os.fstat(descriptor)
         if before.st_size > entry["size"]:
             raise self.core.Refused("RESTORE_SHADOW_CHANGED")
@@ -268,10 +271,10 @@ class Shadows:
         finally:
             os.close(source)
 
-    def _partial(self, parent, name, entries):
+    def _partial(self, parent: int, name: str, entries: dict[str, ResourceEntry]) -> dict[str, os.stat_result]:
         found = {}
 
-        def visit(directory_fd, leaf, relative):
+        def visit(directory_fd: int, leaf: str, relative: str) -> None:
             entry = entries.get(relative)
             if entry is None:
                 raise self.core.Refused("RESTORE_SHADOW_CHANGED")
@@ -303,7 +306,7 @@ class Shadows:
         visit(parent, name, "")
         return found
 
-    def undo(self, step, proof):
+    def undo(self, step: Step, proof: Proof) -> None:
         parent, _name, resource = self._open(step)
         owner = resource["shadow"] + ".owner"
         temporary = owner + ".tmp" + proof["nonce"]
@@ -374,7 +377,7 @@ class Shadows:
         finally:
             os.close(parent)
 
-    def cleanup_commit(self, step, proof):
+    def cleanup_commit(self, step: Step, proof: Proof) -> None:
         parent, _name, resource = self._open(step)
         try:
             self._parent(parent, proof)

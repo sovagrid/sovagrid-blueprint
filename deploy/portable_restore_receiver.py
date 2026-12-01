@@ -24,6 +24,12 @@ import subprocess
 import sys
 import time
 import uuid
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, IO, Iterator, Mapping, TypeGuard, cast
+
+if TYPE_CHECKING:
+    from deploy.host_image_export import ImagePlatform
+    from deploy.portable_restore_types import (PartState, PendingChunk, Publication, ReceiverStatus, Registration, RunnerMetadata, TransferIntent, TransferRequest, UploadState)
 
 sys.dont_write_bytecode = True
 PROTOCOL = "sovagrid-portable-restore-target-v1"
@@ -51,20 +57,20 @@ def need(value: object, code: str) -> None:
         raise Refused(code)
 
 
-def _id(value):
+def _id(value: object) -> str:
     need(isinstance(value, str) and ID.fullmatch(value), "INVALID_OPERATION")
-    return value
+    return cast(str, value)
 
 
-def _sha(value):
+def _sha(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
-def _canonical(value):
+def _canonical(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
-def _unique(pairs):
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         need(key not in result, "INVALID_JSON")
@@ -72,7 +78,7 @@ def _unique(pairs):
     return result
 
 
-def _parse(raw):
+def _parse(raw: bytes | bytearray) -> Any:
     try:
         return json.loads(raw, object_pairs_hook=_unique,
                           parse_constant=lambda _value: (_ for _ in ()).throw(Refused("INVALID_JSON")))
@@ -80,22 +86,22 @@ def _parse(raw):
         raise Refused("INVALID_JSON") from exc
 
 
-def _host(path):
+def _host(path: Path | str) -> Path:
     return ROOT / str(path).lstrip("/")
 
 
-def _private(info, *, directory=False, nlinks=(1,)):
+def _private(info: os.stat_result, *, directory: bool = False, nlinks: tuple[int, ...] = (1,)) -> None:
     need((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)) and
          info.st_uid == UID and info.st_gid == GID and
          stat.S_IMODE(info.st_mode) == (0o700 if directory else 0o600) and
          (directory or info.st_nlink in nlinks), "UNSAFE_RECEIVER_STATE")
 
 
-def _fingerprint(info):
+def _fingerprint(info: os.stat_result) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def _safe_open(path, *, directory=False):
+def _safe_open(path: Path, *, directory: bool = False) -> int:
     need(path.is_absolute() and path != Path("/"), "INVALID_PATH")
     descriptor = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -117,7 +123,7 @@ def _safe_open(path, *, directory=False):
         raise
 
 
-def _read(parent, name, limit=MAX_JSON):
+def _read(parent: int, name: str, limit: int = MAX_JSON) -> Any:
     descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         before = os.fstat(descriptor)
@@ -136,10 +142,11 @@ def _read(parent, name, limit=MAX_JSON):
         os.close(descriptor)
 
 
-def _rename(source_fd, source, destination_fd, destination):
+def _rename(source_fd: int, source: str, destination_fd: int, destination: str) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     rename = getattr(libc, "renameat2", None)
-    need(rename is not None, "ATOMIC_PUBLICATION_UNAVAILABLE")
+    if rename is None:
+        raise Refused("ATOMIC_PUBLICATION_UNAVAILABLE")
     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     rename.restype = ctypes.c_int
     if rename(source_fd, os.fsencode(source), destination_fd, os.fsencode(destination), 1):
@@ -149,7 +156,7 @@ def _rename(source_fd, source, destination_fd, destination):
         raise OSError(value, "receiver atomic publication failed")
 
 
-def _write_all(descriptor, raw, offset=None):
+def _write_all(descriptor: int, raw: bytes, offset: int | None = None) -> None:
     at = 0
     while at < len(raw):
         count = (os.write(descriptor, raw[at:]) if offset is None else
@@ -158,7 +165,7 @@ def _write_all(descriptor, raw, offset=None):
         at += count
 
 
-def _save(parent, name, value, *, initial=False):
+def _save(parent: int, name: str, value: object, *, initial: bool = False) -> None:
     raw = _canonical(value)
     need(len(raw) <= MAX_JSON, "RECEIVER_STATE_LIMIT")
     if not initial:
@@ -179,7 +186,7 @@ def _save(parent, name, value, *, initial=False):
     os.fsync(parent)
 
 
-def _directory(parent, name, *, create=False):
+def _directory(parent: int, name: str, *, create: bool = False) -> int:
     if create:
         try:
             os.mkdir(name, 0o700, dir_fd=parent)
@@ -195,7 +202,7 @@ def _directory(parent, name, *, create=False):
         raise
 
 
-def _operation(operation):
+def _operation(operation: str) -> int:
     _id(operation)
     for path in (Path("/root"), BASE):
         ancestor = _safe_open(path, directory=True)
@@ -213,7 +220,7 @@ def _operation(operation):
 
 
 @contextmanager
-def installation_lock():
+def installation_lock() -> Iterator[int]:
     need(os.geteuid() == UID, "ROOT_REQUIRED")
     run = _safe_open(Path("/run"), directory=True)
     descriptor = None
@@ -236,7 +243,7 @@ def installation_lock():
 
 
 @contextmanager
-def _locked(operation, *, mutation=False, shared=False):
+def _locked(operation: str, *, mutation: bool = False, shared: bool = False) -> Iterator[int]:
     need(os.geteuid() == UID, "ROOT_REQUIRED")
     need(not mutation or not shared, "INVALID_RECEIVER_LOCK")
     with ExitStack() as stack:
@@ -256,7 +263,7 @@ def _locked(operation, *, mutation=False, shared=False):
         yield parent
 
 
-def _runner_metadata(parent, operation):
+def _runner_metadata(parent: int, operation: str) -> RunnerMetadata:
     record = _read(parent, "runner.json", 4096)
     need(isinstance(record, dict) and set(record) == {"protocol", "operation_id", "runner_bytes",
          "runner_archive_sha256", "runner_manifest_sha256", "dependencies_ready"} and
@@ -264,10 +271,10 @@ def _runner_metadata(parent, operation):
          type(record["runner_bytes"]) is int and 0 < record["runner_bytes"] <= 64 * 1024**2 and
          _sha(record["runner_archive_sha256"]) and _sha(record["runner_manifest_sha256"]) and
          type(record["dependencies_ready"]) is bool, "INVALID_RUNNER")
-    return record
+    return cast("RunnerMetadata", record)
 
 
-def verified_runner(operation):
+def verified_runner(operation: str) -> Path:
     """Verify the independently pinned source map before loading siblings."""
     need(os.geteuid() == UID, "ROOT_REQUIRED")
     parent = _operation(operation)
@@ -301,8 +308,9 @@ def verified_runner(operation):
                     all(part not in (".", "..") for part in name.split("/")) and
                     name.partition("/")[0] in COMPONENTS and _sha(digest), "INVALID_RUNNER")
                 allowed_dirs.update(str(value) for value in Path(name).parents if str(value) != ".")
-            actual, total = set(), 0
-            def walk(folder, prefix):
+            actual: set[str] = set()
+            total = 0
+            def walk(folder: int, prefix: str) -> None:
                 nonlocal total
                 for name in os.listdir(folder):
                     relative = prefix + name
@@ -341,7 +349,7 @@ def verified_runner(operation):
         os.close(parent)
 
 
-def _hash_fd(descriptor, count, *, offset=0):
+def _hash_fd(descriptor: int, count: int, *, offset: int = 0) -> str:
     digest, position, deadline = hashlib.sha256(), offset, time.monotonic() + 1200
     while position < offset + count:
         need(time.monotonic() < deadline, "TIME_LIMIT")
@@ -352,7 +360,7 @@ def _hash_fd(descriptor, count, *, offset=0):
     return digest.hexdigest()
 
 
-def _validate_request(value, operation, runner):
+def _validate_request(value: Any, operation: str, runner: RunnerMetadata) -> TransferRequest:
     need(isinstance(value, dict) and set(value) == {"protocol", "operation_id", "archive_id",
          "runner_manifest_sha256", "runner_archive_sha256", "artifacts"} and
          value["protocol"] == PROTOCOL and value["operation_id"] == operation and
@@ -363,27 +371,27 @@ def _validate_request(value, operation, runner):
     for name, part in value["artifacts"].items():
         need(isinstance(part, dict) and set(part) == {"bytes", "sha256"} and type(part["bytes"]) is int and
              0 < part["bytes"] <= MAX_PARTS[name] and _sha(part["sha256"]), "INVALID_REQUEST")
-    return value
+    return cast("TransferRequest", value)
 
 
-def _request(parent, operation):
+def _request(parent: int, operation: str) -> TransferRequest:
     return _validate_request(_read(parent, "request.json", MAX_FRAME), operation,
                              _runner_metadata(parent, operation))
 
 
-def load_request(operation):
+def load_request(operation: str) -> TransferRequest:
     with _locked(operation, shared=True) as parent:
         return _request(parent, operation)
 
 
-def _new_state(request):
+def _new_state(request: TransferRequest) -> UploadState:
     return {"protocol": PROTOCOL, "operation_id": request["operation_id"],
             "request_sha256": hashlib.sha256(_canonical(request)).hexdigest(), "registered": False,
             "intent": None, "registration": None,
             "parts": {part: {"received": 0, "chunks": [], "fingerprint": None, "complete": False} for part in ORDER}}
 
 
-def _state(parent, request):
+def _state(parent: int, request: TransferRequest) -> UploadState:
     state = _read(parent, "upload.json")
     need(isinstance(state, dict) and set(state) == {"protocol", "operation_id", "request_sha256", "registered",
          "intent", "registration", "parts"} and state["protocol"] == PROTOCOL and
@@ -433,21 +441,21 @@ def _state(parent, request):
         proof = registration["image_folder"]
         need(proof is None or isinstance(proof, list) and len(proof) == 2 and
              all(type(item) is int for item in proof), "INVALID_UPLOAD_STATE")
-    return state
+    return cast("UploadState", state)
 
 
-def _public(request, state):
+def _public(request: TransferRequest, state: UploadState) -> ReceiverStatus:
     return {"ok": True, "protocol": PROTOCOL, "operation_id": request["operation_id"],
             "archive_id": request["archive_id"], "request_sha256": state["request_sha256"],
             "registered": state["registered"], "max_chunk_bytes": MAX_CHUNK,
-            "pending_chunk": ({key: value for key, value in state["intent"].items() if key != "inode"}
+            "pending_chunk": (cast("PendingChunk", {key: value for key, value in state["intent"].items() if key != "inode"})
                               if state["intent"] else None),
             "artifacts": {name: {"received": state["parts"][name]["received"], "bytes": record["bytes"],
                              "sha256": record["sha256"], "complete": state["parts"][name]["complete"]}
                       for name, record in request["artifacts"].items()}}
 
 
-def initialize(operation, request):
+def initialize(operation: str, request: Any) -> ReceiverStatus:
     with _locked(operation, mutation=True) as parent:
         request = _validate_request(request, operation, _runner_metadata(parent, operation))
         try:
@@ -479,7 +487,7 @@ def initialize(operation, request):
         return _public(request, state)
 
 
-def _part(parent, name, state, *, pending=False):
+def _part(parent: int, name: str, state: UploadState, *, pending: bool = False) -> int:
     parts = _directory(parent, "parts")
     try:
         descriptor = os.open(name + ".data", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parts)
@@ -497,13 +505,13 @@ def _part(parent, name, state, *, pending=False):
         raise
 
 
-def _prefix(descriptor, part):
+def _prefix(descriptor: int, part: PartState) -> None:
     for chunk in part["chunks"]:
         need(_hash_fd(descriptor, chunk["length"], offset=chunk["offset"]) == chunk["sha256"],
              "RECEIVER_PART_CHANGED")
 
 
-def _empty_part(parent, part, *, resuming):
+def _empty_part(parent: int, part: str, *, resuming: bool) -> int:
     parts = _directory(parent, "parts")
     try:
         try:
@@ -526,7 +534,8 @@ def _empty_part(parent, part, *, resuming):
         os.close(parts)
 
 
-def receive(operation, part, offset, length, digest, payload):
+def receive(operation: str, part: str, offset: int, length: int, digest: str, payload: bytes) -> ReceiverStatus:
+    descriptor: int | None
     need(part in ORDER and type(offset) is int and offset >= 0 and type(length) is int and
          0 < length <= MAX_CHUNK and _sha(digest) and isinstance(payload, bytes) and len(payload) == length and
          hashlib.sha256(payload).hexdigest() == digest, "INVALID_CHUNK")
@@ -586,7 +595,7 @@ def receive(operation, part, offset, length, digest, payload):
                 if descriptor is None:
                     descriptor = _empty_part(parent, part, resuming=False)
                     info = os.fstat(descriptor)
-                    state["intent"]["inode"] = [info.st_dev, info.st_ino]
+                    cast("TransferIntent", state["intent"])["inode"] = [info.st_dev, info.st_ino]
                     _save(parent, "upload.json", state)
             _write_all(descriptor, payload, offset)
             os.fsync(descriptor)
@@ -605,7 +614,7 @@ def receive(operation, part, offset, length, digest, payload):
                 os.close(descriptor)
 
 
-def request_status(operation):
+def request_status(operation: str) -> ReceiverStatus:
     with _locked(operation, shared=True) as parent:
         request = _request(parent, operation)
         state = _state(parent, request)
@@ -613,7 +622,7 @@ def request_status(operation):
             if part["received"] == 0 and not (state["intent"] and state["intent"]["part"] == name):
                 continue
             pending = bool(state["intent"] and state["intent"]["part"] == name)
-            if pending and state["intent"]["inode"] is None:
+            if pending and cast("TransferIntent", state["intent"])["inode"] is None:
                 parts = _directory(parent, "parts")
                 try:
                     try:
@@ -628,7 +637,7 @@ def request_status(operation):
             descriptor = _part(parent, name, state, pending=pending)
             try:
                 if pending:
-                    info, intent = os.fstat(descriptor), state["intent"]
+                    info, intent = os.fstat(descriptor), cast("TransferIntent", state["intent"])
                     need([info.st_dev, info.st_ino] == intent["inode"] and
                          part["received"] <= info.st_size <= part["received"] + intent["length"], "RECEIVER_PART_CHANGED")
                 _prefix(descriptor, part)
@@ -642,7 +651,7 @@ def request_status(operation):
         return _public(request, state)
 
 
-def _targets(request):
+def _targets(request: TransferRequest) -> dict[str, tuple[Path, str]]:
     archive = request["archive_id"]
     return {"host_manifest": (Path("/var/lib/sovagrid-host-backups"), archive + ".manifest.json"),
             "host": (Path("/var/lib/sovagrid-host-backups"), archive + ".tar.gz"),
@@ -651,7 +660,7 @@ def _targets(request):
             "receipt": (Path("/var/lib/sovagrid-host-image-exports") / archive, "receipt.json")}
 
 
-def _destination_folder(path):
+def _destination_folder(path: Path) -> int:
     varlib = _safe_open(Path("/var/lib"), directory=True)
     current = varlib
     try:
@@ -665,14 +674,15 @@ def _destination_folder(path):
         raise
 
 
-def _check_registered(request, state):
+def _check_registered(request: TransferRequest, state: UploadState) -> None:
     for part, (folder, name) in _targets(request).items():
         parent = _safe_open(folder, directory=True)
         descriptor = None
         try:
             _private(os.fstat(parent), directory=True)
-            proof = state["registration"]["parts"][part]
+            proof = cast("Registration", state["registration"])["parts"][part]
             need(proof is not None and proof["published"], "INVALID_UPLOAD_STATE")
+            proof = cast("Publication", proof)
             info = os.fstat(parent)
             need([info.st_dev, info.st_ino] == proof["parent"], "RECEIVER_DESTINATION_CHANGED")
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
@@ -688,13 +698,13 @@ def _check_registered(request, state):
             os.close(parent)
 
 
-def _copy_registered(parent, request, state, part):
+def _copy_registered(parent: int, request: TransferRequest, state: UploadState, part: str) -> None:
     folder, filename = _targets(request)[part]
     destination = _destination_folder(folder)
     source = _part(parent, part, state)
     target = None
     try:
-        publication = state["registration"]["parts"][part]
+        publication = cast("Registration", state["registration"])["parts"][part]
         temporary = ".receive-" + request["operation_id"] + "-" + part
         if publication is None:
             # No existing final or temporary path can be adopted, even with
@@ -709,7 +719,7 @@ def _copy_registered(parent, request, state, part):
             directory = os.fstat(destination)
             publication = {"inode": None, "parent": [directory.st_dev, directory.st_ino],
                            "published": False}
-            state["registration"]["parts"][part] = publication
+            cast("Registration", state["registration"])["parts"][part] = publication
             _save(parent, "upload.json", state)
         if publication["inode"] is None:
             # The durable creation intent precedes opening the private empty
@@ -780,16 +790,17 @@ def _copy_registered(parent, request, state, part):
         os.close(destination)
 
 
-def _module(name):
+def _module(name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location("_sovagrid_receiver_" + name, Path(__file__).with_name(name + ".py"))
-    need(spec is not None and spec.loader is not None, "RUNNER_UNAVAILABLE")
+    if spec is None or spec.loader is None:
+        raise Refused("RUNNER_UNAVAILABLE")
     result = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = result
     spec.loader.exec_module(result)
     return result
 
 
-def _verify_registration(request):
+def _verify_registration(request: TransferRequest) -> None:
     restore = _module("host_restore")
     exporter = restore._portable_export_module()
     try:
@@ -800,7 +811,7 @@ def _verify_registration(request):
         raise Refused(code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "ARTIFACT_VERIFICATION_FAILED") from None
 
 
-def _verify_uploaded(parent, request, state):
+def _verify_uploaded(parent: int, request: TransferRequest, state: UploadState) -> None:
     """Use the existing bounded archive parsers before any public input name.
 
     _record() itself needs published filenames. Its small JSON envelope is
@@ -829,7 +840,7 @@ def _verify_uploaded(parent, request, state):
             datetime.fromisoformat(host["created_at"])
             deadline = time.monotonic() + 1200
             restore._hash_archive(descriptors["host"], host, deadline=deadline)
-            units = {}
+            units: dict[str, str] = {}
             restore._inspect_tar(descriptors["host"], host, restore.backup._sources(host["layout"]),
                                  deadline=deadline, managed_unit_hashes=units)
             os.lseek(descriptors["images_manifest"], 0, os.SEEK_SET)
@@ -839,7 +850,8 @@ def _verify_uploaded(parent, request, state):
                  images["bytes"] == request["artifacts"]["images"]["bytes"] and
                  images["sha256"] == request["artifacts"]["images"]["sha256"], "HOST_ARCHIVE_MISMATCH")
             exporter._hash_tar(descriptors["images"], images, deadline=time.monotonic() + 1200)
-            platforms, exported = {}, {}
+            platforms: dict[str, ImagePlatform] = {}
+            exported: dict[str, str] = {}
             count = exporter._inspect_image_tar(descriptors["images"], images["images"],
                 deadline=time.monotonic() + 1200, platforms=platforms,
                 source_rootfs=images["rootfs_sha256"], exported_configs=exported)
@@ -854,7 +866,7 @@ def _verify_uploaded(parent, request, state):
         raise Refused(code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "ARTIFACT_VERIFICATION_FAILED") from None
 
 
-def register(operation):
+def register(operation: str) -> ReceiverStatus:
     with _locked(operation, mutation=True) as parent:
         request = _request(parent, operation)
         state = _state(parent, request)
@@ -881,7 +893,7 @@ def register(operation):
                         need(not os.path.lexists(_host(folder) / name), "RECEIVER_DESTINATION_EXISTS")
                 state["registration"] = {"parts": {part: None for part in ORDER}, "image_folder": None}
                 _save(parent, "upload.json", state)
-            image_folder = state["registration"]["image_folder"]
+            image_folder = cast("Registration", state["registration"])["image_folder"]
             try:
                 artifact = os.open(request["archive_id"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=image_root)
             except FileNotFoundError:
@@ -894,7 +906,7 @@ def register(operation):
                 info = os.fstat(artifact)
                 if image_folder is None:
                     need(not os.listdir(artifact), "RECEIVER_DESTINATION_CHANGED")
-                    state["registration"]["image_folder"] = [info.st_dev, info.st_ino]
+                    cast("Registration", state["registration"])["image_folder"] = [info.st_dev, info.st_ino]
                     _save(parent, "upload.json", state)
                 else:
                     need([info.st_dev, info.st_ino] == image_folder, "RECEIVER_DESTINATION_CHANGED")
@@ -913,7 +925,7 @@ def register(operation):
             os.close(image_root)
 
 
-def dependencies(operation):
+def dependencies(operation: str) -> dict[str, object]:
     runner = verified_runner(operation)
     # No operation lock is held while run.sh acquires installation lock.
     parent = _operation(operation)
@@ -938,7 +950,7 @@ def dependencies(operation):
             "runner_archive_sha256": record["runner_archive_sha256"], "dependencies_ready": True}
 
 
-def dispatch_frame(operation, frame, stream):
+def dispatch_frame(operation: str, frame: Any, stream: IO[bytes]) -> Mapping[str, object]:
     need(isinstance(frame, dict) and isinstance(frame.get("action"), str), "INVALID_FRAME")
     action = frame["action"]
     if action == "init":
@@ -959,11 +971,11 @@ def dispatch_frame(operation, frame, stream):
         return {"status": request_status, "register": register, "deps": dependencies}[action](operation)
     if action in ("preview", "start", "operation-status", "recover", "retry"):
         verified_runner(operation)
-        return _module("portable_restore_target").dispatch_frame(operation, frame)
+        return cast(Mapping[str, object], _module("portable_restore_target").dispatch_frame(operation, frame))
     raise Refused("INVALID_FRAME")
 
 
-def serve(operation, input_stream=None, output_stream=None):
+def serve(operation: str, input_stream: IO[bytes] | None = None, output_stream: IO[bytes] | None = None) -> None:
     _id(operation)
     verified_runner(operation)
     input_stream = input_stream or sys.stdin.buffer
@@ -991,7 +1003,8 @@ def serve(operation, input_stream=None, output_stream=None):
             return
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
+    value: Mapping[str, object]
     operation = argv[1] if len(argv) > 1 else ""
     try:
         need(len(argv) >= 2, "USAGE")

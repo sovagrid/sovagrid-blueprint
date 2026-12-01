@@ -8,13 +8,18 @@ import json
 import os
 import re
 import uuid
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from deploy.portable_restore_apply import Journal
+    from deploy.portable_restore_types import HistoryProof, RetryRecord, RetryReply, RetryStatus
 
 
 PROTOCOL = "sovagrid-portable-restore-retry-v1"
 MAX_FILE = 8 * 1024**2
 
 
-def _read(core, fd, name, uid, gid, maximum=MAX_FILE):
+def _read(core: Any, fd: int, name: str, uid: int, gid: int, maximum: int = MAX_FILE) -> tuple[bytes, HistoryProof] | None:
     try:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
     except FileNotFoundError:
@@ -22,13 +27,13 @@ def _read(core, fd, name, uid, gid, maximum=MAX_FILE):
     try:
         raw, _fingerprint = core._read_private_fd(descriptor, maximum=maximum, uid=uid, gid=gid)
         info = os.fstat(descriptor)
-        return raw, {"device": info.st_dev, "inode": info.st_ino,
+        return cast(bytes, raw), {"device": info.st_dev, "inode": info.st_ino,
                      "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
     finally:
         os.close(descriptor)
 
 
-def _save(core, fd, name, value, uid, gid, *, initial):
+def _save(core: Any, fd: int, name: str, value: RetryRecord, uid: int, gid: int, *, initial: bool) -> None:
     temporary = name + "." + uuid.uuid4().hex + ".tmp"
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
     try:
@@ -51,7 +56,7 @@ def _save(core, fd, name, value, uid, gid, *, initial):
             pass
 
 
-def _validate(core, value, identity, expected):
+def _validate(core: Any, value: object, identity: str, expected: object) -> None:
     if (not isinstance(value, dict) or set(value) != {"protocol", "id", "terminal_sha256", "nonce", "phase", "files"} or
             value["protocol"] != PROTOCOL or value["id"] != identity or value["terminal_sha256"] != expected or
             not isinstance(expected, str) or core.SHA.fullmatch(expected) is None or
@@ -79,7 +84,7 @@ def _validate(core, value, identity, expected):
         raise core.Refused("INVALID_RESTORE_RETRY")
 
 
-def inspect(restore, core, identity):
+def inspect(restore: Any, core: Any, identity: str) -> RetryStatus | None:
     """Read a partial retry even after its live journal has been archived."""
     restore._require_root()
     identity = core._id(identity)
@@ -100,18 +105,18 @@ def inspect(restore, core, identity):
         os.close(fd)
 
 
-def retry(restore, core, identity, expected):
+def retry(restore: Any, core: Any, identity: str, expected: str) -> RetryReply:
     restore._require_root()
     identity = core._id(identity)
     if not isinstance(expected, str) or core.SHA.fullmatch(expected) is None:
         raise core.Refused("INVALID_RESTORE_REVIEW")
     with core.transaction_locks(restore) as (fd, _exporter):
         uid, gid = restore.backup.ROOT_UID, restore.backup.ROOT_GID
-        journal = core.Journal(fd, identity, uid=uid, gid=gid)
+        journal: Journal = core.Journal(fd, identity, uid=uid, gid=gid)
         live = journal.read()
         name = ".retry-" + identity + ".json"
         saved = _read(core, fd, name, uid, gid, 16384)
-        previous = None if saved is None else json.loads(saved[0], object_pairs_hook=core._unique)
+        previous: RetryRecord | None = None if saved is None else json.loads(saved[0], object_pairs_hook=core._unique)
         if previous is not None:
             _validate(core, previous, identity,
                       previous.get("terminal_sha256") if isinstance(previous, dict) else None)
@@ -133,24 +138,27 @@ def retry(restore, core, identity, expected):
         for entry in os.listdir(fd):
             match = re.fullmatch(r"\.apply-([0-9a-f]{32})\.json", entry)
             if match and match[1] != identity:
-                other = core.Journal(fd, match[1], uid=uid, gid=gid).read()
-                if other["phase"] not in ("committed", "rolled_back"):
+                other_journal: Journal = core.Journal(fd, match[1], uid=uid, gid=gid)
+                other = other_journal.read()
+                if cast("dict[str, object]", other)["phase"] not in ("committed", "rolled_back"):
                     raise core.Refused("OTHER_RESTORE_RECOVERY_REQUIRED")
         continuing = previous is not None and previous["phase"] == "archiving"
+        value: RetryRecord
         if continuing:
+            previous = cast("RetryRecord", previous)
             if previous["terminal_sha256"] != expected:
                 raise core.Refused("STALE_RESTORE_REVIEW")
             value = previous
         elif live is None:
-            value = previous
+            value = cast("RetryRecord", previous)
         else:
             value = {"protocol": PROTOCOL, "id": identity, "terminal_sha256": expected,
                      "nonce": uuid.uuid4().hex, "phase": "archiving", "files": []}
-            for kind, source in (("journal", journal.name), ("plan", ".apply-plan-" + identity + ".json"),
+            for kind, source_name in (("journal", journal.name), ("plan", ".apply-plan-" + identity + ".json"),
                                  ("compose", ".apply-compose-" + identity + ".json")):
-                record = _read(core, fd, source, uid, gid)
+                record = _read(core, fd, source_name, uid, gid)
                 if record is not None:
-                    value["files"].append({"kind": kind, "source": source,
+                    value["files"].append({"kind": kind, "source": source_name,
                         "destination": ".history-" + identity + "-" + value["nonce"] + "-" + kind + ".json",
                         "proof": record[1]})
             _validate(core, value, identity, expected)

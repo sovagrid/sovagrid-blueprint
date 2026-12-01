@@ -16,6 +16,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard, TypedDict, cast
 import re
 import selectors
 import shutil
@@ -31,7 +33,7 @@ import zlib
 sys.dont_write_bytecode = True
 
 
-def _sibling(filename: str, name: str):
+def _sibling(filename: str, name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
     if spec is None or spec.loader is None:
         raise RuntimeError("SovaGrid archive validator unavailable")
@@ -45,8 +47,13 @@ def _sibling(filename: str, name: str):
     return module
 
 
-restore = _sibling("host_restore.py", "_sovagrid_host_images_restore")
-backup = restore.backup
+if TYPE_CHECKING:
+    from deploy import host_restore as restore
+    from deploy import host_backup as host_backup
+    backup = host_backup
+else:
+    restore = _sibling("host_restore.py", "_sovagrid_host_images_restore")
+    backup = restore.backup
 PROTOCOL = "sovagrid-host-images-v1"
 PORTABLE_RECEIPT_V1 = "sovagrid-portable-host-receipt-v1"
 PORTABLE_RECEIPT = "sovagrid-portable-host-receipt-v2"
@@ -86,6 +93,74 @@ MAX_ROOTFS_LAYERS = 128
 MIN_FREE = backup.MIN_FREE
 
 
+# Docker configuration blobs have an intentionally open JSON schema. The archive
+# envelope, platform, file tables and portable receipts below are closed records.
+DockerConfig: TypeAlias = dict[str, Any]
+FileTable: TypeAlias = dict[str, tuple[int, str]]
+Offsets: TypeAlias = dict[str, int]
+
+
+class ImagePlatform(TypedDict):
+    os: str
+    architecture: str
+
+
+class ArtifactDigest(TypedDict):
+    bytes: int
+    sha256: str
+
+
+class ImageManifest(ArtifactDigest):
+    protocol: str
+    id: str
+    # Host manifests preserve legacy hash values accepted through str(value).
+    host_archive_sha256: object
+    source_manifest_sha256: object
+    layout: str
+    created_at: str
+    files: int
+    images: dict[str, str]
+    container_ids: dict[str, str]
+    exported_configs: dict[str, str]
+    rootfs_sha256: dict[str, str]
+
+
+class UnitState(TypedDict):
+    active: bool
+    enablement: str
+    sha256: str
+
+
+class PortableReceiptFields(TypedDict):
+    protocol: str
+    host_archive_id: str
+    host_archive_sha256: object
+    source_manifest_sha256: object
+    images_sha256: str
+    images: dict[str, str]
+    container_ids: dict[str, str]
+    exported_configs: dict[str, str]
+    rootfs_sha256: dict[str, str]
+    active_units: list[str]
+    unit_hashes: dict[str, str]
+
+
+class PortableReceipt(PortableReceiptFields, total=False):
+    unit_states: dict[str, UnitState]
+
+
+class ImageReply(TypedDict, total=False):
+    ok: bool
+    protocol: str
+    id: str
+    verified: bool
+    image_count: int
+    bytes: int
+    apply_available: bool
+    receipt: PortableReceipt | None
+    platforms: dict[str, ImagePlatform]
+
+
 class Refused(RuntimeError):
     """Stable refusal code without command output or private paths."""
 
@@ -100,7 +175,7 @@ def _sha(value: object) -> bool:
     return isinstance(value, str) and IMAGE_ID.fullmatch(value) is not None
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict:
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -109,7 +184,7 @@ def _unique(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _verified_host(identity: str, *, deadline: float) -> tuple[int, dict, tuple, dict[str, str]]:
+def _verified_host(identity: str, *, deadline: float) -> tuple[int, backup.ArchiveManifest, tuple[int, ...], dict[str, str]]:
     """Pin the host archive FD throughout export, including its source bundle."""
     fd, manifest = restore._archive_fd(identity)
     try:
@@ -331,7 +406,7 @@ def _parse_json(raw: bytes) -> object:
         raise Refused("INVALID_IMAGE_ARCHIVE") from exc
 
 
-def _oci_blob(descriptor: object, files: dict, *, media_type: str) -> str:
+def _oci_blob(descriptor: object, files: FileTable, *, media_type: str) -> str:
     if (not isinstance(descriptor, dict) or
             set(descriptor) != {"mediaType", "digest", "size"} or
             descriptor["mediaType"] != media_type or
@@ -341,10 +416,10 @@ def _oci_blob(descriptor: object, files: dict, *, media_type: str) -> str:
     name = "blobs/sha256/" + descriptor["digest"][7:]
     if name not in files or files[name][0] != descriptor["size"]:
         raise Refused("INVALID_IMAGE_ARCHIVE")
-    return name
+    return cast(str, name)
 
 
-def _oci_json(fd: int, name: str, files: dict, offsets: dict,
+def _oci_json(fd: int, name: str, files: FileTable, offsets: Offsets,
               metadata: list[int], *, limit: int = MAX_CONFIG) -> object:
     size = files[name][0]
     metadata[0] += size
@@ -356,7 +431,7 @@ def _oci_json(fd: int, name: str, files: dict, offsets: dict,
     return _parse_json(raw)
 
 
-def _oci_diff_id(fd: int, name: str, files: dict, offsets: dict,
+def _oci_diff_id(fd: int, name: str, files: FileTable, offsets: Offsets,
                  expanded: list[int], *, deadline: float) -> str:
     """Hash an OCI gzip layer's uncompressed tar with a strict output cap."""
     remaining = files[name][0]
@@ -434,7 +509,7 @@ def _classic_same(left: object, right: object) -> bool:
         raise Refused("INVALID_IMAGE_ARCHIVE") from exc
 
 
-def _classic_config(value: object, *, legacy_onbuild: bool = False) -> dict:
+def _classic_config(value: object, *, legacy_onbuild: bool = False) -> DockerConfig:
     if value is None:
         value = {}
     if (not isinstance(value, dict) or
@@ -479,8 +554,8 @@ def _classic_instant(value: object) -> tuple[datetime, str] | None:
     return instant, (match[2] or "").ljust(9, "0")
 
 
-def _classic_metadata(fd: int, files: dict, offsets: dict, metadata: list[int],
-                      unreferenced: set[str], configs: dict[str, dict], *,
+def _classic_metadata(fd: int, files: FileTable, offsets: Offsets, metadata: list[int],
+                      unreferenced: set[str], configs: dict[str, DockerConfig], *,
                       deadline: float) -> set[str]:
     """Close Docker classic's compatibility blobs against the verified image DAG.
 
@@ -492,7 +567,7 @@ def _classic_metadata(fd: int, files: dict, offsets: dict, metadata: list[int],
     if len(unreferenced) > sum(len(config["rootfs"]["diff_ids"])
                                for config in configs.values()):
         raise Refused("INVALID_IMAGE_ARCHIVE")
-    by_parent: dict[str | None, list[tuple[str, dict]]] = {}
+    by_parent: dict[str | None, list[tuple[str, DockerConfig]]] = {}
     for name in sorted(unreferenced):
         if time.monotonic() > deadline:
             raise Refused("TIME_LIMIT")
@@ -515,7 +590,7 @@ def _classic_metadata(fd: int, files: dict, offsets: dict, metadata: list[int],
     raise Refused("INVALID_IMAGE_ARCHIVE")
 
 
-def _classic_v1_graph(by_parent: dict, configs: dict[str, dict], unreferenced: set[str], *,
+def _classic_v1_graph(by_parent: dict[str | None, list[tuple[str, DockerConfig]]], configs: dict[str, DockerConfig], unreferenced: set[str], *,
                        legacy_onbuild: bool, deadline: float) -> set[str]:
     used: set[str] = set()
     epoch = _classic_instant("1970-01-01T00:00:00Z")
@@ -569,11 +644,11 @@ def _classic_v1_graph(by_parent: dict, configs: dict[str, dict], unreferenced: s
     return used
 
 
-def _inspect_oci_tar(fd: int, image_ids: dict[str, str], files: dict,
-                     offsets: dict, seen: set[str], captured: dict,
-                     *, deadline: float, platforms: dict | None = None,
-                     source_rootfs: dict | None = None,
-                     exported_configs: dict | None = None,
+def _inspect_oci_tar(fd: int, image_ids: dict[str, str], files: FileTable,
+                     offsets: Offsets, seen: set[str], captured: dict[str, bytes],
+                     *, deadline: float, platforms: dict[str, ImagePlatform] | None = None,
+                     source_rootfs: dict[str, str] | None = None,
+                     exported_configs: dict[str, str] | None = None,
                      runtime_ids: dict[str, list[str]] | None = None) -> int:
     if (set(seen) - set(files) != {"blobs", "blobs/sha256"} or
             not {"index.json", "manifest.json", "oci-layout"} <= set(files)):
@@ -733,13 +808,15 @@ def _inspect_oci_tar(fd: int, image_ids: dict[str, str], files: dict,
             classic_configs[service] = config
             repositories["sovagrid-" + service] = {
                 "local": config["rootfs"]["diff_ids"][-1][7:]}
+        if nested is not None:
+            nested = cast(DockerConfig, nested)
         if nested is not None and len(nested["manifests"]) == 2:
             att = nested["manifests"][1]
             if (not isinstance(att, dict) or set(att) !=
                     {"mediaType", "digest", "size", "platform", "annotations"} or
                     att["platform"] != {"os": "unknown", "architecture": "unknown"} or
                     att["annotations"] != {
-                        "vnd.docker.reference.digest": primary["digest"],
+                        "vnd.docker.reference.digest": cast(dict[str, object], primary)["digest"],
                         "vnd.docker.reference.type": "attestation-manifest"}):
                 raise Refused("INVALID_IMAGE_ARCHIVE")
             att_name = _oci_blob({key: att[key] for key in
@@ -809,9 +886,9 @@ def _inspect_oci_tar(fd: int, image_ids: dict[str, str], files: dict,
 
 
 def _inspect_image_tar(fd: int, image_ids: dict[str, str], *, deadline: float,
-                       platforms: dict | None = None,
-                       source_rootfs: dict | None = None,
-                       exported_configs: dict | None = None,
+                       platforms: dict[str, ImagePlatform] | None = None,
+                       source_rootfs: dict[str, str] | None = None,
+                       exported_configs: dict[str, str] | None = None,
                        runtime_ids: dict[str, list[str]] | None = None) -> int:
     """Validate exact Docker-save members before any later docker-load design."""
     os.lseek(fd, 0, os.SEEK_SET)
@@ -974,7 +1051,7 @@ def _read_exact(fd: int, limit: int) -> bytes:
     return bytes(raw)
 
 
-def _manifest(fd: int, identity: str) -> dict:
+def _manifest(fd: int, identity: str) -> ImageManifest:
     info = os.fstat(fd)
     if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (
             backup.ROOT_UID, backup.ROOT_GID, 0o600):
@@ -1024,10 +1101,10 @@ def _manifest(fd: int, identity: str) -> dict:
                 re.fullmatch(r"[0-9a-f]{64}", item) is None
                 for item in value["rootfs_sha256"].values())):
         raise Refused("INVALID_MANIFEST")
-    return value
+    return cast(ImageManifest, value)
 
 
-def _artifact(identity: str) -> tuple[Path, int, int, dict]:
+def _artifact(identity: str) -> tuple[Path, int, int, ImageManifest]:
     folder, root_fd = _output(create=False)
     try:
         try:
@@ -1068,7 +1145,7 @@ def _artifact(identity: str) -> tuple[Path, int, int, dict]:
         os.close(root_fd)
 
 
-def _hash_tar(fd: int, record: dict, *, deadline: float) -> tuple:
+def _hash_tar(fd: int, record: ArtifactDigest, *, deadline: float) -> tuple[int, ...]:
     before = restore._fingerprint(os.fstat(fd))
     os.lseek(fd, 0, os.SEEK_SET)
     digest = hashlib.sha256()
@@ -1089,7 +1166,7 @@ def _hash_tar(fd: int, record: dict, *, deadline: float) -> tuple:
     return before
 
 
-def _valid_portable_receipt(value: object, identity: str, record: dict) -> bool:
+def _valid_portable_receipt(value: object, identity: str, record: ImageManifest) -> TypeGuard[PortableReceipt]:
     fields = {
             "protocol", "host_archive_id", "host_archive_sha256",
             "source_manifest_sha256", "images_sha256", "images",
@@ -1149,7 +1226,7 @@ def _valid_portable_receipt(value: object, identity: str, record: dict) -> bool:
 
 
 def _read_portable_receipt(directory_fd: int, identity: str,
-                           record: dict, *, required: bool) -> dict | None:
+                           record: ImageManifest, *, required: bool) -> PortableReceipt | None:
     try:
         fd = os.open("receipt.json", os.O_RDONLY | os.O_NOFOLLOW |
                      os.O_CLOEXEC, dir_fd=directory_fd)
@@ -1175,7 +1252,7 @@ def _read_portable_receipt(directory_fd: int, identity: str,
         os.close(fd)
 
 
-def _publish_portable_receipt_locked(identity: str, receipt: dict) -> None:
+def _publish_portable_receipt_locked(identity: str, receipt: PortableReceipt) -> None:
     """Atomically add a root-only receipt to a just-created image artifact.
 
     The caller holds the host operation/update locks. A crash before rename
@@ -1225,7 +1302,7 @@ def _publish_portable_receipt_locked(identity: str, receipt: dict) -> None:
         os.close(root_fd)
 
 
-def verify(identity: str, *, require_receipt: bool = False) -> dict:
+def verify(identity: str, *, require_receipt: bool = False) -> ImageReply:
     backup._require_root()
     identity = _id(identity)
     deadline = time.monotonic() + 2 * backup.MAX_SECONDS
@@ -1240,7 +1317,7 @@ def verify(identity: str, *, require_receipt: bool = False) -> dict:
             raise Refused("HOST_ARCHIVE_MISMATCH")
         deadline = time.monotonic() + MAX_IMAGE_SECONDS
         before = _hash_tar(tar_fd, record, deadline=deadline)
-        platforms: dict[str, dict[str, str]] = {}
+        platforms: dict[str, ImagePlatform] = {}
         exported_configs: dict[str, str] = {}
         count = _inspect_image_tar(tar_fd, record["images"], deadline=deadline,
                                    platforms=platforms,
@@ -1256,7 +1333,7 @@ def verify(identity: str, *, require_receipt: bool = False) -> dict:
                 {name: state["sha256"] for name, state in
                  receipt["unit_states"].items()} != archived_unit_hashes):
             raise Refused("INVALID_RECEIPT")
-        result = {"ok": True, "protocol": PROTOCOL, "id": identity,
+        result: ImageReply = {"ok": True, "protocol": PROTOCOL, "id": identity,
                   "verified": True, "image_count": len(record["images"]),
                   "bytes": record["bytes"], "apply_available": False}
         if require_receipt:
@@ -1268,8 +1345,8 @@ def verify(identity: str, *, require_receipt: bool = False) -> dict:
         os.close(directory_fd)
 
 
-def _create_locked(identity: str, *, expected_installed: dict | None = None,
-                   expected_unit_hashes: dict[str, str] | None = None) -> dict:
+def _create_locked(identity: str, *, expected_installed: dict[str, dict[str, str]] | None = None,
+                   expected_unit_hashes: dict[str, str] | None = None) -> ImageManifest:
     """Create a paired artifact while the caller owns candidate/public locks."""
     backup._require_root()
     identity = _id(identity)
@@ -1335,7 +1412,7 @@ def _create_locked(identity: str, *, expected_installed: dict | None = None,
                                       2 * backup.MAX_SECONDS)
                 if restore._fingerprint(os.fstat(host_fd)) != before:
                     raise Refused("HOST_ARCHIVE_CHANGED")
-                record = {"protocol": PROTOCOL, "id": identity,
+                record: ImageManifest = {"protocol": PROTOCOL, "id": identity,
                           "host_archive_sha256": host["sha256"],
                           "source_manifest_sha256": host["source_manifest_sha256"],
                           "layout": host["layout"],
@@ -1375,7 +1452,7 @@ def _create_locked(identity: str, *, expected_installed: dict | None = None,
         os.close(host_fd)
 
 
-def create(identity: str) -> dict:
+def create(identity: str) -> ImageReply:
     backup._require_root()
     identity = _id(identity)
     with backup._locks():
