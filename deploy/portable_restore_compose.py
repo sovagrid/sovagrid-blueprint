@@ -159,11 +159,13 @@ class Compose:
             if len(ports) != len(set(ports)) or set(ports) != required_ports:
                 raise self.core.Refused("RESTORE_COMPOSE_CONFIGURATION_INVALID")
             allowed = {"hub": {"/var/lib/sovagrid/hub": ("/data", False),
+                                "/var/lib/sovagrid/.runtime-admission.lock": ("/run/sovagrid-runtime-admission.lock", True),
                                 "/var/lib/sovagrid/vpn": ("/vpn", True),
                                 "/run/sovagrid-hub-backup": ("/run/sovagrid-hub-backup", True),
                                 "/etc/sovagrid-hub/bot.token": ("/run/secrets/telegram-bot-token", True)},
                        "web": {"/var/lib/sovagrid/caddy": ("/data", False)},
-                       "ssh-gateway": {"/run/sovagrid-web-agent": ("/run/sovagrid-web-agent", True)}}[service]
+                       "ssh-gateway": {"/run/sovagrid-web-agent": ("/run/sovagrid-web-agent", True),
+                                       "/var/lib/sovagrid/.runtime-admission.lock": ("/run/sovagrid-runtime-admission.lock", True)}}[service]
             for mount in value.get("volumes", []):
                 source = mount.get("source")
                 expected = allowed.get(source)

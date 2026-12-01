@@ -158,6 +158,21 @@ class HostBackupTest(unittest.TestCase):
         self.assertEqual(backup.verify(result["id"])["verified"], True)
         self.assertEqual(backup.list_archives()["archives"], [result])
 
+    def test_runtime_admission_lock_is_optional_and_preserves_readonly_metadata(self) -> None:
+        name = "/var/lib/sovagrid/.runtime-admission.lock"
+        definition = next(item for item in backup.CORE if item.path == name)
+        self.assertFalse(definition.required)
+        self.assertEqual((definition.owner, definition.gid, definition.exact_mode), (0, 0, 0o444))
+        target = self.root / name.lstrip("/")
+        target.write_bytes(b"")
+        target.chmod(0o444)
+        self.sources += (backup.Source(name, self.uid, exact_mode=0o444, gid=self.gid),)
+        result = self.archive()
+        self.assertTrue(backup.verify(result["id"])["verified"])
+        with tarfile.open(self.root / "var/lib/sovagrid-host-backups" / (result["id"] + ".tar.gz")) as archive:
+            item = archive.getmember(name.lstrip("/"))
+            self.assertEqual((item.mode, item.uid, item.gid), (0o444, self.uid, self.gid))
+
     def test_vpn_routing_lock_is_archived_only_with_exact_private_metadata(self) -> None:
         directory = self.root / "etc/sovagrid-vpn-routing"
         directory.mkdir(parents=True, mode=0o700)

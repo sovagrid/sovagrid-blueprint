@@ -29,9 +29,9 @@ import tarfile
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import FrameType
-from typing import IO, Literal, NoReturn, TypedDict, cast, overload
+from typing import IO, Literal, NoReturn, Protocol, TypedDict, cast, overload
 
 
 class UnitState(TypedDict):
@@ -1922,11 +1922,12 @@ def automatic_agent_quiescence() -> Iterator[_AgentIdleGuard]:
             connection.close()
 
 
-def _automatic_idle_busy(db: sqlite3.Connection) -> bool:
+def _automatic_idle_busy(db: sqlite3.Connection, runtime_reserved: bool = False) -> bool:
     now = int(time.time())
     # A recently expired browser session may still own an in-memory PTY.
     return bool(
-        db.execute('SELECT 1 FROM sessions WHERE expires_at>? LIMIT 1', (now - 300,)).fetchone()
+        (not runtime_reserved and db.execute(
+            'SELECT 1 FROM sessions WHERE expires_at>? LIMIT 1', (now - 300,)).fetchone())
         or db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','delivered') LIMIT 1").fetchone()
         or db.execute('SELECT 1 FROM pending_commands WHERE expires_at>? LIMIT 1', (now,)).fetchone()
     )
@@ -1974,7 +1975,8 @@ class _IdleBarrierHolder:
         self.reaped = True
 
 
-def _idle_barrier_child(database: Path, ack_fd: int, release_fd: int) -> NoReturn:
+def _idle_barrier_child(database: Path, ack_fd: int, release_fd: int,
+                        runtime_reserved: bool = False) -> NoReturn:
     """Hold the SQLite reservation with the same filesystem identity as Hub."""
     status = b'S'
     sent = False
@@ -2002,7 +2004,7 @@ def _idle_barrier_child(database: Path, ack_fd: int, release_fd: int) -> NoRetur
         db = sqlite3.connect(uri, uri=True, timeout=0,
                              isolation_level=None)
         db.execute('BEGIN IMMEDIATE')
-        if _automatic_idle_busy(db):
+        if _automatic_idle_busy(db, runtime_reserved):
             status = b'B'
         else:
             status = b'R'
@@ -2033,7 +2035,7 @@ def _idle_barrier_child(database: Path, ack_fd: int, release_fd: int) -> NoRetur
 
 
 @contextlib.contextmanager
-def automatic_idle_barrier() -> Iterator[_IdleBarrierHolder]:
+def automatic_idle_barrier(*, runtime_reserved: bool = False) -> Iterator[_IdleBarrierHolder]:
     """Serialize the final idle read with Hub writes until its container stops.
 
     Hub uses BEGIN IMMEDIATE for login, jobs and agent writes. With the same
@@ -2070,7 +2072,7 @@ def automatic_idle_barrier() -> Iterator[_IdleBarrierHolder]:
     if pid == 0:
         os.close(ack_read)
         os.close(release_write)
-        _idle_barrier_child(database, ack_write, release_read)
+        _idle_barrier_child(database, ack_write, release_read, runtime_reserved)
     os.close(ack_write)
     os.close(release_read)
     holder = _IdleBarrierHolder(pid, release_write, database, info)
@@ -2088,6 +2090,26 @@ def automatic_idle_barrier() -> Iterator[_IdleBarrierHolder]:
     finally:
         os.close(ack_read)
         holder.close()
+
+
+class RuntimeFence(Protocol):
+    def assert_held(self) -> None: ...
+
+
+@contextlib.contextmanager
+def automatic_runtime_admission(images: Mapping[str, str]) -> Iterator[RuntimeFence | None]:
+    """Use live work leases when supported; older runtimes keep session guard."""
+    namespace = runpy.run_path(str(Path(__file__).with_name('runtime_admission.py')))
+    acquire = cast(Callable[[Path, Mapping[str, str]],
+                            contextlib.AbstractContextManager[RuntimeFence | None]], namespace['exclusive'])
+    with contextlib.ExitStack() as stack:
+        try:
+            fence = stack.enter_context(acquire(path('/var/lib/sovagrid/.runtime-admission.lock'), images))
+        except BlockingIOError:
+            fail('BUSY')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            fail('STATE')
+        yield fence
 
 @contextlib.contextmanager
 def installation_lock() -> Iterator[int]:
@@ -2184,12 +2206,17 @@ def _apply_locked(candidate_digest: str, expected_manifest: str, *, automatic: b
         agent_admission = contextlib.ExitStack()
         operation_locks.callback(agent_admission.close)
         agent_guard = agent_admission.enter_context(automatic_agent_quiescence()) if automatic else None
+        runtime_admission = contextlib.ExitStack()
+        operation_locks.callback(runtime_admission.close)
+        runtime_fence = runtime_admission.enter_context(automatic_runtime_admission(images)) if automatic else None
         # Reserve Hub's SQLite writer before any service stops. Login, jobs,
         # Telegram confirmations and Agent writes all serialize on this DB.
         # Keep the reservation until the Hub container is confirmed stopped.
         admission = contextlib.ExitStack()
         operation_locks.callback(admission.close)
-        barrier = admission.enter_context(automatic_idle_barrier()) if automatic else None
+        barrier = (admission.enter_context(automatic_idle_barrier(runtime_reserved=True))
+                   if runtime_fence is not None else
+                   admission.enter_context(automatic_idle_barrier()) if automatic else None)
         folder = transactions / (str(time.time_ns()) + '-' + candidate_digest[:12])
         created = False
         try:
@@ -2226,6 +2253,8 @@ def _apply_locked(candidate_digest: str, expected_manifest: str, *, automatic: b
                 if running:
                     raise UpdateFailure('container did not stop: hub')
                 barrier.assert_held()
+                if runtime_fence is not None:
+                    runtime_fence.assert_held()
                 agent_guard.assert_held()
                 admission.close()
                 # The Hub is down, so no new relay or command can be handed
@@ -2256,6 +2285,9 @@ def _apply_locked(candidate_digest: str, expected_manifest: str, *, automatic: b
                 fail('COMPAT')
             admission.close()
             agent_admission.close()
+            if runtime_fence is not None:
+                runtime_fence.assert_held()
+            runtime_admission.close()
             emit('SG_APPLY_STAGE:STOPPED')
             (folder / 'snapshot').mkdir(mode=0o700)
             for index, value in enumerate(SNAPSHOT):
@@ -2317,6 +2349,7 @@ def _apply_locked(candidate_digest: str, expected_manifest: str, *, automatic: b
             # Release the writer reservation before rollback can restart Hub.
             admission.close()
             agent_admission.close()
+            runtime_admission.close()
             emit('SG_APPLY_STAGE:ROLLBACK')
             if restore(folder, state):
                 finalize_rollback(folder)

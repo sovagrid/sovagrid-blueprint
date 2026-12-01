@@ -53,6 +53,23 @@ class IdleBarrierTests(unittest.TestCase):
     def writer(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_path, timeout=0, isolation_level=None)
 
+    def test_runtime_reservation_allows_valid_login_but_keeps_command_barrier(self) -> None:
+        with contextlib.closing(self.writer()) as writer:
+            writer.execute("INSERT INTO sessions(expires_at) VALUES (9999999999)")
+        with update.automatic_idle_barrier(runtime_reserved=True) as holder:
+            holder.assert_held()
+            with contextlib.closing(self.writer()) as writer:
+                with self.assertRaises(sqlite3.OperationalError):
+                    writer.execute("BEGIN IMMEDIATE")
+        for table, field, value in (("jobs", "state", "queued"),
+                                    ("pending_commands", "expires_at", 9999999999)):
+            with self.subTest(table=table), contextlib.closing(self.writer()) as writer:
+                writer.execute(f"INSERT INTO {table}({field}) VALUES (?)", (value,))
+                with self.assertRaisesRegex(update.UpdateFailure, "BUSY"):
+                    with update.automatic_idle_barrier(runtime_reserved=True):
+                        self.fail("unfinished work was ignored")
+                writer.execute(f"DELETE FROM {table}")
+
     @staticmethod
     @contextlib.contextmanager
     def fake_agent_gate():
@@ -207,6 +224,7 @@ class IdleBarrierTests(unittest.TestCase):
         with mock.patch.object(update, "private_candidate_root"), \
              mock.patch.object(update, "validate_lock"), \
              mock.patch.object(update, "automatic_agent_quiescence", self.fake_agent_gate), \
+             mock.patch.object(update, "automatic_runtime_admission", side_effect=lambda _images: contextlib.nullcontext(None)), \
              mock.patch.object(update, "public_web_lock", side_effect=contextlib.nullcontext), \
              mock.patch.object(update, "service_setup_lock", side_effect=contextlib.nullcontext), \
              mock.patch.object(update, "managed_vpn_locks", side_effect=contextlib.nullcontext), \
@@ -289,6 +307,7 @@ class IdleBarrierTests(unittest.TestCase):
         with mock.patch.object(update, "private_candidate_root"), \
              mock.patch.object(update, "validate_lock"), \
              mock.patch.object(update, "automatic_agent_quiescence", agent_gate), \
+             mock.patch.object(update, "automatic_runtime_admission", side_effect=lambda _images: contextlib.nullcontext(None)), \
              mock.patch.object(update, "automatic_idle_barrier", writer_barrier), \
              mock.patch.object(update, "public_web_lock", side_effect=contextlib.nullcontext), \
              mock.patch.object(update, "service_setup_lock", side_effect=contextlib.nullcontext), \

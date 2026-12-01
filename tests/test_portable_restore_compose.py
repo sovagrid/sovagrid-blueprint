@@ -116,6 +116,19 @@ class ComposeTest(unittest.TestCase):
         self.assertIsNone(self.network)
         self.assertFalse(any("prune" in args or "down" in args or "--force" in args for args in self.calls))
 
+    def test_runtime_admission_mount_is_accepted_only_at_exact_readonly_path(self):
+        mount = {"type": "bind", "source": "/var/lib/sovagrid/.runtime-admission.lock",
+                 "target": "/run/sovagrid-runtime-admission.lock", "read_only": True}
+        self.config["services"]["hub"]["volumes"].append(mount)
+        self.driver.prepare(self.step)
+        for field, value in (("read_only", False), ("target", "/etc/admission")):
+            with self.subTest(field=field):
+                previous = mount[field]
+                mount[field] = value
+                with self.assertRaisesRegex(core.Refused, "RESTORE_COMPOSE_CONFIGURATION_INVALID"):
+                    self.driver.prepare(self.step)
+                mount[field] = previous
+
     def test_foreign_container_with_same_project_service_never_stops(self):
         proof = self.driver.prepare(self.step)
         self.start()

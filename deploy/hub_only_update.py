@@ -886,9 +886,11 @@ def _recover_pending() -> None:
         raise Refused("RECOVERED")
 
 
-def _automatic_barrier(admission: contextlib.ExitStack) -> common._IdleBarrierHolder:
+def _automatic_barrier(admission: contextlib.ExitStack, *,
+                       runtime_reserved: bool = False) -> common._IdleBarrierHolder:
     try:
-        return admission.enter_context(common.automatic_idle_barrier())
+        return admission.enter_context(common.automatic_idle_barrier(runtime_reserved=True)
+                                       if runtime_reserved else common.automatic_idle_barrier())
     except common.UpdateFailure as exc:
         if str(exc) == "BUSY":
             raise Refused("BUSY") from exc
@@ -933,9 +935,14 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
                                              text=True, timeout=10, check=True).stdout.strip()
         units = {name: _unit_state(name) for name in UNITS}
         external_runtime = _external_runtime()
+        runtime_admission = contextlib.ExitStack()
+        locks.callback(runtime_admission.close)
+        runtime_fence = (runtime_admission.enter_context(common.automatic_runtime_admission(images))
+                         if automatic else None)
         admission = contextlib.ExitStack()
         locks.callback(admission.close)
-        barrier = _automatic_barrier(admission) if automatic else None
+        barrier = (_automatic_barrier(admission, runtime_reserved=runtime_fence is not None)
+                   if automatic else None)
         folder = TRANSACTIONS / (str(time.time_ns()) + "-" + archive_sha[:12])
         created = False
         try:
@@ -970,6 +977,8 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
                     capture_output=True, text=True, timeout=10, check=True).stdout.strip()
                 need(not running, "CONTAINER_STOP")
                 cast("common._IdleBarrierHolder", barrier).assert_held()
+                if runtime_fence is not None:
+                    runtime_fence.assert_held()
                 admission.close()
             common.command(["systemctl", "stop", "sovagrid-vpn-status.timer",
                             "sovagrid-vpn-status.service"], timeout=40)
@@ -995,6 +1004,9 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
                     need(not running, "CONTAINER_STOP")
             need(common.candidate_security_compatible(staged), "CANDIDATE_INCOMPATIBLE")
             admission.close()
+            if runtime_fence is not None:
+                runtime_fence.assert_held()
+            runtime_admission.close()
             (folder / "snapshot").mkdir(mode=0o700)
             for index, name in enumerate(SNAPSHOT):
                 item = Path(name)
@@ -1052,6 +1064,7 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
             # The DB has not been copied until after the confirmed stop. A
             # preparing rollback must be able to restart Hub and write to it.
             admission.close()
+            runtime_admission.close()
             emit("SG_HUB_ONLY_STAGE:ROLLBACK")
             if _restore(folder, state):
                 try:

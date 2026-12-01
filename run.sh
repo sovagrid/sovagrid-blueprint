@@ -1079,7 +1079,7 @@ fi
    ! -L $source_root/sovagrid-vpn/deploy/install-wireguard-control.py &&
    ! -L $source_root/sovagrid-vpn/sovagrid_vpn/wireguard_install.py ]] ||
   die 'managed WireGuard installer source is missing or a symlink'
-for auto_file in auto_update.py remote_update_worker.py managed_security_state.py runtime_locks.py service_accounts.py sovagrid-auto-update.service sovagrid-auto-update.timer \
+for auto_file in auto_update.py remote_update_worker.py managed_security_state.py runtime_locks.py runtime_admission.py service_accounts.py sovagrid-auto-update.service sovagrid-auto-update.timer \
                  release_feed.py sovagrid-release-feed.service sovagrid-release-feed.timer \
                  sovagrid-hub-backup-control.socket sovagrid-hub-backup-control.service compose.backup.yaml \
                  external_agent_operation.py sovagrid-external-agent-apply@.service; do
@@ -1406,6 +1406,7 @@ if (( with_containers )); then
 fi
 
 install -d -o root -g root -m 0700 /var/lib/sovagrid
+python3 -B -I "$source_root/sovagrid-blueprint/deploy/runtime_admission.py" prepare
 install -d -o sovagrid-hub -g sovagrid-hub -m 0700 /var/lib/sovagrid/hub
 install -d -o root -g sovagrid-hub -m 0750 /var/lib/sovagrid/vpn
 install -d -o sovagrid-web -g sovagrid-web -m 0700 /var/lib/sovagrid/caddy

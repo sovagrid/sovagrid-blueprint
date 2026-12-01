@@ -207,6 +207,8 @@ class Entry:
 # These are state/configuration roots created by SovaGrid, not a filesystem
 # walk of /etc, /root, /home, arbitrary Docker volumes, or SSH key stores.
 CORE = (
+    Source("/var/lib/sovagrid/.runtime-admission.lock", owner=ROOT_UID,
+           exact_mode=0o444, gid=ROOT_GID),
     Source("/var/lib/sovagrid/hub", HUB_UID, "dir", True, True, 0o700, HUB_UID),
     Source("/var/lib/sovagrid/caddy", WEB_UID, "dir", True, True, 0o700, WEB_UID),
     Source("/var/lib/sovagrid/backups", kind="dir", private=True, exact_mode=0o700,

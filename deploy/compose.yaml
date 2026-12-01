@@ -16,7 +16,13 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 128
     mem_limit: 256m
+    environment:
+      SOVAGRID_RUNTIME_ADMISSION_LOCK: /run/sovagrid-runtime-admission.lock
     volumes:
+      - type: bind
+        source: /var/lib/sovagrid/.runtime-admission.lock
+        target: /run/sovagrid-runtime-admission.lock
+        read_only: true
       - type: bind
         source: ${SOVAGRID_HUB_DATA_DIR:?Set SOVAGRID_HUB_DATA_DIR to an absolute path on the Docker host}
         target: /data
@@ -76,6 +82,12 @@ services:
     mem_limit: 128m
     environment:
       SOVAGRID_HOST_SSH_PORT: ${SOVAGRID_HOST_SSH_PORT:-22}
+      SOVAGRID_RUNTIME_ADMISSION_LOCK: /run/sovagrid-runtime-admission.lock
+    volumes:
+      - type: bind
+        source: /var/lib/sovagrid/.runtime-admission.lock
+        target: /run/sovagrid-runtime-admission.lock
+        read_only: true
     networks: [private]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8768/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
