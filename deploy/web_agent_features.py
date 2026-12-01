@@ -181,7 +181,7 @@ class AgentFeatureJobs:
 
                         if terminal_only and terminal_enabled is not None:
                             current = target("status")["current"]
-                            desired = {"commands": current["commands"], "terminal": terminal_enabled, "files": current["files"]}
+                            desired = cast("AgentFeatures", {**current, "terminal": terminal_enabled})
                         status = target("status") if desired is None else target("preview", features=desired)
                         registration = api.get(status["identity"]["enrollment_id"])
                         registration = self._bind(status, policy, registration, server_id)
