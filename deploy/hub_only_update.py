@@ -156,6 +156,7 @@ UNITS = LOCAL_CONTAINERS_ALL_UNITS + WEB_AGENT_UNITS
 LOCAL_SERVICE_UNITS = ("sovagrid-service-local-control.socket",
                        "sovagrid-service-local-control.service")
 REQUIRED_CANDIDATE = (
+    "sovagrid-blueprint/deploy/service_accounts.py",
     "sovagrid-blueprint/deploy/promote_agent_only.py",
     "sovagrid-blueprint/deploy/hub_only_update.py",
     "sovagrid-blueprint/deploy/hub_only_auto_update.py",

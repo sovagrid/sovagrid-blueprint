@@ -1079,7 +1079,7 @@ fi
    ! -L $source_root/sovagrid-vpn/deploy/install-wireguard-control.py &&
    ! -L $source_root/sovagrid-vpn/sovagrid_vpn/wireguard_install.py ]] ||
   die 'managed WireGuard installer source is missing or a symlink'
-for auto_file in auto_update.py remote_update_worker.py managed_security_state.py runtime_locks.py sovagrid-auto-update.service sovagrid-auto-update.timer \
+for auto_file in auto_update.py remote_update_worker.py managed_security_state.py runtime_locks.py service_accounts.py sovagrid-auto-update.service sovagrid-auto-update.timer \
                  release_feed.py sovagrid-release-feed.service sovagrid-release-feed.timer \
                  sovagrid-hub-backup-control.socket sovagrid-hub-backup-control.service compose.backup.yaml \
                  external_agent_operation.py sovagrid-external-agent-apply@.service; do
@@ -1367,54 +1367,28 @@ install_web_agent_service() {
   say 'Web Agent installer is ready for reviewed SSH enrollment'
 }
 
+# Record only identities actually created by this installation. Matching
+# pre-existing accounts stay outside its removal ownership.
 reserve_identity() {
-  local name=$1 uid=$2
-  local existing
-  existing=$(getent passwd "$uid" | cut -d: -f1 || true)
-  [[ -z $existing || $existing == "$name" ]] || die "UID $uid belongs to $existing"
-  existing=$(getent group "$uid" | cut -d: -f1 || true)
-  [[ -z $existing || $existing == "$name" ]] || die "GID $uid belongs to $existing"
-  if getent group "$name" >/dev/null; then
-    [[ $(getent group "$name" | cut -d: -f3) == "$uid" ]] || die "$name group has a different GID"
-  else
-    groupadd --system --gid "$uid" "$name"
-  fi
-  if getent passwd "$name" >/dev/null; then
-    [[ $(id -u "$name") == "$uid" ]] || die "$name user has a different UID"
-    [[ $(id -g "$name") == "$uid" ]] || die "$name user has a different primary GID"
-  else
-    useradd --system --uid "$uid" --gid "$uid" --home-dir /nonexistent --shell /usr/sbin/nologin "$name"
-  fi
+  python3 -B -I "$blueprint_dir/deploy/service_accounts.py" ensure-fixed "$1" ||
+    die 'could not reserve a tracked SovaGrid service identity'
 }
-reserve_identity sovagrid-hub 10001
-reserve_identity sovagrid-web 10002
+reserve_identity hub
+reserve_identity web
 if (( ! web_agent_deferred )); then
-  existing_web_agent_group=$(getent group 10005 | cut -d: -f1 || true)
-  [[ -z $existing_web_agent_group || $existing_web_agent_group == sovagrid-web-agent ]] ||
-    die 'GID 10005 is already assigned; cannot grant the SSH gateway Web Agent access'
-  if getent group sovagrid-web-agent >/dev/null; then
-    [[ $(getent group sovagrid-web-agent | cut -d: -f3) == 10005 ]] ||
-      die 'sovagrid-web-agent group has a different GID'
-  else
-    groupadd --system --gid 10005 sovagrid-web-agent
-  fi
+  python3 -B -I "$blueprint_dir/deploy/service_accounts.py" ensure-group ||
+    die 'could not reserve the tracked Web Agent group'
 fi
 if (( with_terminal )); then
-  reserve_identity sovagrid-shell 10003
+  reserve_identity shell
   [[ $(id -nG sovagrid-shell) == sovagrid-shell ]] || die 'sovagrid-shell must not have supplementary groups'
 fi
 if (( with_journal )); then
-  reserve_identity sovagrid-journal 10004
+  reserve_identity journal
   getent group systemd-journal >/dev/null || die 'systemd-journal group is unavailable on this host'
 fi
-
-if ! getent group sovagrid >/dev/null; then groupadd --system sovagrid; fi
-if getent passwd sovagrid >/dev/null; then
-  [[ $(id -u sovagrid) != 0 ]] || die 'sovagrid Agent user must not be root'
-  [[ $(id -gn sovagrid) == sovagrid ]] || die 'sovagrid Agent user has an unexpected primary group'
-else
-  useradd --system --gid sovagrid --home-dir /var/lib/sovagrid-agent --shell /usr/sbin/nologin sovagrid
-fi
+python3 -B -I "$blueprint_dir/deploy/service_accounts.py" ensure-agent ||
+  die 'could not reserve the tracked Agent identity'
 if (( with_journal )); then
   for broad_group in systemd-journal adm; do
     if id -nG sovagrid | tr ' ' '\n' | grep -Fxq "$broad_group"; then

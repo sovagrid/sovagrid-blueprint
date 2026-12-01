@@ -429,7 +429,7 @@ class HubOnlyUpdatePolicy(unittest.TestCase):
     def test_staged_helper_import_does_not_modify_candidate_tree(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
-            for filename in ("hub_only_update.py", "remote_update_worker.py", "promote_agent_only.py",
+            for filename in ("hub_only_update.py", "remote_update_worker.py", "service_accounts.py", "promote_agent_only.py",
                              "local_operations.py", "local_container_inventory.py"):
                 shutil.copyfile(DEPLOY / filename, source / filename)
             result = subprocess.run([sys.executable, "-I", str(source / "hub_only_update.py"), "preview"],

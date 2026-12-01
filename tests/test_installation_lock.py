@@ -145,7 +145,9 @@ class InstallationLockTests(unittest.TestCase):
         self.assertLess(ordinary.index('exec 9>>"$candidate_root/.lock"'),
                         ordinary.index("\ninstall_core_dependencies\n"))
         self.assertLess(ordinary.index('exec 9>>"$candidate_root/.lock"'),
-                        ordinary.index("    useradd --system"))
+                        ordinary.index('ensure-fixed "$1"'))
+        self.assertLess(ordinary.index('exec 9>>"$candidate_root/.lock"'),
+                        ordinary.index(" ensure-agent"))
 
 
 if __name__ == "__main__":
