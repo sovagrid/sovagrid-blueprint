@@ -2,14 +2,14 @@
 
 SovaGrid — набор отдельных приложений и служб для доступа к серверам, наблюдения за их состоянием и реагирования на события.
 
-После 1.0.0 в исходниках готовится допуск по [зависимостям и возможностям системы](SYSTEM_REQUIREMENTS.md), без белого списка названий и версий дистрибутивов. Опубликованные пакеты 1.0.0 пока сохраняют прежние ограничения Ubuntu.
+Актуальный серверный пакет проверяет [зависимости и возможности системы](SYSTEM_REQUIREMENTS.md), без белого списка названий и версий дистрибутивов. В основном интерфейсе — серверы, обычная SSH-консоль и краткие метрики; дополнительные инструменты находятся в «Дополнительно».
 
 ## Репозитории
 
 | Репозиторий | Назначение |
 |---|---|
 | [sovagrid-hub](https://github.com/sovagrid/sovagrid-hub) | API, пользователи, роли, история метрик, инциденты, Telegram и очередь заданий |
-| [sovagrid-agent](https://github.com/sovagrid/sovagrid-agent) | Сбор метрик и исполнение явно разрешённых заданий на Ubuntu |
+| [sovagrid-agent](https://github.com/sovagrid/sovagrid-agent) | Сбор метрик и исполнение явно разрешённых заданий на Linux |
 | [sovagrid-apple](https://github.com/sovagrid/sovagrid-apple) | Нативные приложения для iPhone, iPad и macOS |
 | [sovagrid-android](https://github.com/sovagrid/sovagrid-android) | Нативное приложение для Android |
 | [sovagrid-web](https://github.com/sovagrid/sovagrid-web) | Веб-панель для компьютера и мобильного браузера |

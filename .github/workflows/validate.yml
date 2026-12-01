@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: sovagrid/sovagrid-web
-          ref: daa0476ae9aabbdba05014b409f7db856dabd419
+          ref: 3325302e110972fb97106f843a54a2b41106a64d
           path: fixture-web
           persist-credentials: false
       - uses: actions/checkout@v6
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: sovagrid/sovagrid-agent
-          ref: a89528209290a8139edbd364f26b647792d8d890
+          ref: 4b87eb35b68d559f29cc86e8de93c9779c287cfe
           path: fixture-agent
           persist-credentials: false
       - uses: actions/checkout@v6
