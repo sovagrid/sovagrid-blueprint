@@ -30,7 +30,7 @@ import tarfile
 import time
 import uuid
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 
 sys.dont_write_bytecode = True
@@ -52,7 +52,7 @@ def _sibling(filename: str, name: str) -> ModuleType:
 
 if TYPE_CHECKING:
     from deploy.portable_restore_api import CoreAPI, ExporterAPI, RestoreAPI
-    from deploy.portable_restore_types import ApplyPreview, ArchiveInspection, CleanPlanView, StageMarker
+    from deploy.portable_restore_types import ApplyPreview, ApplyStatus, RetryReply, ArchiveInspection, VerifiedArchive, CompatibilityPlan, CleanArchivePlan, DockerTarget, PortableReviewFields, PortableCleanPlan, StageCreated, StageStatus, PortableStageStatus, PortableMetadataHashes, BaseApplyReview, StageMarker
     from deploy.host_image_export import ImageReply, PortableReceipt
     from deploy import host_backup as _host_backup
     backup = _host_backup
@@ -159,13 +159,13 @@ def _require_root() -> None:
         raise Refused("ROOT_REQUIRED")
 
 
-def _id(value: Any) -> str:
+def _id(value: object) -> str:
     if not isinstance(value, str) or ID.fullmatch(value) is None:
         raise Refused("INVALID_ID")
     return value
 
 
-def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         if key in value:
@@ -679,7 +679,7 @@ def _archived_vpn_ports(instances: set[str], contents: dict[str, bytes],
     return sorted(ports), True
 
 
-def verify(identity: str) -> dict[str, Any]:
+def verify(identity: str) -> VerifiedArchive:
     """Validate a private archive and every member without extracting it."""
     _require_root()
     identity = _id(identity)
@@ -696,7 +696,7 @@ def verify(identity: str) -> dict[str, Any]:
     return {"ok": True, "protocol": PROTOCOL, "verified": True, **result}
 
 
-def plan(identity: str) -> dict[str, Any]:
+def plan(identity: str) -> CompatibilityPlan:
     """Show compatibility only; no write path or restore authority exists."""
     result = verify(identity)
     target = backup.plan()
@@ -745,7 +745,7 @@ def _target_path(path: str) -> tuple[bool, bool]:
     raise Refused("INVALID_TARGET")
 
 
-def clean_plan(identity: str) -> dict[str, Any]:
+def clean_plan(identity: str) -> CleanArchivePlan:
     """Validate a copied archive and inspect a target without installed state.
 
     The archive still lives in the private backup directory. No member is
@@ -823,7 +823,7 @@ def _portable_export_module() -> ExporterAPI:
     return cast("ExporterAPI", _sibling("host_image_export.py", "_sovagrid_restore_portable_export"))
 
 
-def _portable_metadata_hashes(exporter: ExporterAPI, identity: str) -> dict[str, str]:
+def _portable_metadata_hashes(exporter: ExporterAPI, identity: str) -> PortableMetadataHashes:
     """Hash the exact root-owned metadata beside the already bounded image tar.
 
     The image tar digest alone does not bind the operator's service activation
@@ -851,13 +851,13 @@ def _portable_metadata_hashes(exporter: ExporterAPI, identity: str) -> dict[str,
                 result[key] = hashlib.sha256(raw).hexdigest()
             finally:
                 os.close(fd)
-        return result
+        return cast("PortableMetadataHashes", result)
     finally:
         os.close(tar_fd)
         os.close(directory_fd)
 
 
-def _verified_portable_pair(exporter: ExporterAPI, identity: str) -> tuple[ImageReply, dict[str, str]]:
+def _verified_portable_pair(exporter: ExporterAPI, identity: str) -> tuple[ImageReply, PortableMetadataHashes]:
     """Verify contents while preventing the exporter from replacing metadata."""
     _folder, root_fd = exporter._output(create=False)
     try:
@@ -891,7 +891,7 @@ def _read_command(args: list[str], *, limit: int = MAX_DOCKER_OUTPUT) -> str | N
         return None
 
 
-def _docker_target() -> dict[str, Any]:
+def _docker_target() -> DockerTarget:
     """Inspect only the target daemon and names a restore could collide with."""
     info = _read_command([*DOCKER, "info", "--format",
                           "{{.OSType}}|{{.Architecture}}|{{.DockerRootDir}}"],
@@ -995,7 +995,7 @@ def _restore_scratch_free() -> int:
         raise Refused("TARGET_CHECK_UNAVAILABLE") from exc
 
 
-def portable_clean_plan(identity: str) -> CleanPlanView:
+def portable_clean_plan(identity: str) -> PortableCleanPlan:
     """Verify a transferred host+image pair and inspect clean-host conflicts.
 
     This is advisory and grants no restore authority. A future apply must
@@ -1072,8 +1072,8 @@ def portable_clean_plan(identity: str) -> CleanPlanView:
         blockers.append("DISK_SPACE")
     physical_blockers = list(dict.fromkeys(blockers))
     supported = _portable_backend_supported()
-    result = {**clean, "portable_verified": True,
-            "host_archive_sha256": receipt["host_archive_sha256"],
+    result: PortableReviewFields = {**clean, "portable_verified": True,
+            "host_archive_sha256": cast(str, receipt["host_archive_sha256"]),
             "images_sha256": receipt["images_sha256"],
             **metadata_hashes,
             "image_count": artifact["image_count"], "image_bytes": artifact["bytes"],
@@ -1090,11 +1090,10 @@ def portable_clean_plan(identity: str) -> CleanPlanView:
             "backend_supported": supported, "target_ready": not physical_blockers,
             "apply_available": False,  # A final staged resource review is still required.
             "blockers": ([] if supported else ["APPLY_NOT_IMPLEMENTED"]) + physical_blockers}
-    result["review_sha256"] = _portable_review_sha256(identity, result)
-    return cast("CleanPlanView", result)
+    return {**result, "review_sha256": _portable_review_sha256(identity, result)}
 
 
-def _portable_review_sha256(identity: str, plan_result: dict[str, Any]) -> str:
+def _portable_review_sha256(identity: str, plan_result: PortableReviewFields) -> str:
     """Bind one explicit review to the pair and relevant clean-host observations.
 
     Exact free byte counts vary harmlessly as journals grow; the disk-space
@@ -1335,7 +1334,7 @@ def _stage_tree_digest(path: Path, *, deadline: float) -> str:
     return digest.hexdigest()
 
 
-def stage_status(identity: str, *, _root_fd: int | None = None) -> dict[str, Any]:
+def stage_status(identity: str, *, _root_fd: int | None = None) -> StageStatus:
     """Recheck the private tree and the original archive without changing it."""
     _require_root()
     identity = _id(identity)
@@ -1421,7 +1420,7 @@ def stage_status(identity: str, *, _root_fd: int | None = None) -> dict[str, Any
         os.close(root_fd)
 
 
-def stage(identity: str) -> dict[str, Any]:
+def stage(identity: str) -> StageCreated:
     """Atomically publish a sealed private copy; never touch live paths."""
     _require_root()
     identity = _id(identity)
@@ -1650,7 +1649,7 @@ def _portable_backend_supported() -> bool:
     return getattr(_sibling("portable_restore_apply.py", "_sovagrid_restore_capabilities"), "APPLY_ENABLED", False) is True
 
 
-def portable_stage_status(identity: str, *, _root_fd: int | None = None) -> dict[str, Any]:
+def portable_stage_status(identity: str, *, _root_fd: int | None = None) -> PortableStageStatus:
     """Recheck the sealed host tree and exact image pair without applying it."""
     _require_root()
     identity = _id(identity)
@@ -1709,7 +1708,7 @@ def portable_stage_status(identity: str, *, _root_fd: int | None = None) -> dict
                         (["RECEIPT_V1_UNSUPPORTED"] if receipt.get("protocol") == PORTABLE_RECEIPT_V1 else [])}
 
 
-def portable_stage(identity: str, expected_review_sha256: str) -> dict[str, Any]:
+def portable_stage(identity: str, expected_review_sha256: str) -> PortableStageStatus:
     """Seal a reviewed portable pair; resumable after an interrupted marker write."""
     _require_root()
     identity = _id(identity)
@@ -1811,7 +1810,7 @@ def _portable_apply_preview_base(identity: str, *, _root_fd: int | None = None) 
     if staged.get("receipt_protocol") == PORTABLE_RECEIPT_V1:
         blockers.append("RECEIPT_V1_UNSUPPORTED")
     bounded = list(dict.fromkeys(blockers))
-    record = {"protocol": "sovagrid-portable-restore-apply-review-v1",
+    record: BaseApplyReview = {"protocol": "sovagrid-portable-restore-apply-review-v1",
               "id": identity,
               "stage_review_sha256": staged["review_sha256"],
               "target_review_sha256": target["review_sha256"],
@@ -1856,16 +1855,16 @@ def portable_apply_preview(identity: str, *, _root_fd: int | None = None) -> App
         raise Refused(str(exc)) from None
 
 
-def _portable_transaction(command: str, identity: str, review: str | None = None) -> dict[str, Any]:
+def _portable_transaction(command: str, identity: str, review: str | None = None) -> ApplyStatus | RetryReply:
     transaction = cast("CoreAPI", _sibling("portable_restore_apply.py", "_sovagrid_portable_restore_apply"))
     try:
         if command == "portable-apply":
-            return cast(dict[str, Any], transaction.apply_host(cast("RestoreAPI", sys.modules[__name__]), identity, cast(str, review)))
+            return transaction.apply_host(cast("RestoreAPI", sys.modules[__name__]), identity, cast(str, review))
         if command == "portable-apply-recover":
-            return cast(dict[str, Any], transaction.recover_host(cast("RestoreAPI", sys.modules[__name__]), identity))
+            return transaction.recover_host(cast("RestoreAPI", sys.modules[__name__]), identity)
         if command == "portable-apply-retry":
-            return cast(dict[str, Any], transaction.retry_host(cast("RestoreAPI", sys.modules[__name__]), identity, cast(str, review)))
-        return cast(dict[str, Any], transaction.host_status(cast("RestoreAPI", sys.modules[__name__]), identity))
+            return transaction.retry_host(cast("RestoreAPI", sys.modules[__name__]), identity, cast(str, review))
+        return transaction.host_status(cast("RestoreAPI", sys.modules[__name__]), identity)
     except transaction.Refused as exc:
         raise Refused(str(exc)) from None
     except RuntimeError as exc:

@@ -180,7 +180,7 @@ class ApplyPreview(TypedDict, total=False):
     target_conflicts: int
     target_unsafe_paths: int
     target_identity_conflicts: int
-    target_docker_conflicts: int
+    target_docker_conflicts: int | None
     target_ports_in_use: int | None
     target_vpn_ports_in_use: int | None
     target_free_bytes: int
@@ -380,7 +380,7 @@ class TargetStatus(TargetStatusFields, total=False):
 
 class ArchiveInspection(TypedDict):
     archive: ArchiveSummary
-    source_manifest_sha256: object
+    source_manifest_sha256: str
     uncompressed_bytes: int
     entries: int
     generated_bytecode_files: int
@@ -404,27 +404,123 @@ class StageMarker(TypedDict):
     created_at: str
 
 
-class CleanPlanView(TypedDict):
-    host_archive_sha256: str
-    source_manifest_sha256: object
-    images_sha256: str
-    image_manifest_sha256: str
-    portable_receipt_sha256: str
-    image_bytes: int
+class ImageContent(TypedDict):
+    exported_configs: dict[str, str]
+    rootfs_sha256: dict[str, str]
+
+
+class VerifiedArchive(ArchiveInspection):
+    ok: bool
+    protocol: str
+    verified: bool
+
+
+class CompatibilityPlan(VerifiedArchive):
+    target_layout: str
+    target_manifest_sha256: str | None
+    target_running_containers: list[str]
+    target_active_units: list[str]
+    target_offline_ready: bool
+    same_layout: bool
+    same_source: bool
+    apply_available: bool
+    blockers: list[str]
+
+
+class CleanArchivePlan(VerifiedArchive):
+    target_kind: str
+    target_empty: bool
     target_conflicts: int
     target_unsafe_paths: int
     target_identity_conflicts: int
-    target_docker_conflicts: int
+    apply_available: bool
+    blockers: list[str]
+
+
+class DockerTarget(TypedDict):
+    available: bool
+    architecture: str | None
+    conflicts: int | None
+    root_free_bytes: int | None
+
+
+class PortableReviewFields(CleanArchivePlan):
+    portable_verified: bool
+    host_archive_sha256: str
+    images_sha256: str
+    image_manifest_sha256: str
+    portable_receipt_sha256: str
+    image_count: int
+    image_bytes: int
+    image_platforms: dict[str, ImagePlatform]
+    target_docker_available: bool
+    target_docker_architecture: str | None
+    target_docker_conflicts: int | None
     target_ports_in_use: int | None
     target_vpn_ports_in_use: int | None
     target_free_bytes: int
     required_free_bytes: int
-    review_sha256: str
-    blockers: list[str]
+    backend_supported: bool
     target_ready: bool
-    target_empty: bool
 
 
-class ImageContent(TypedDict):
-    exported_configs: dict[str, str]
-    rootfs_sha256: dict[str, str]
+class PortableCleanPlan(PortableReviewFields):
+    review_sha256: str
+
+
+CleanPlanView = PortableCleanPlan
+
+
+class StageCreated(TypedDict):
+    ok: bool
+    protocol: str
+    id: str
+    staged: bool
+    entries: int
+    uncompressed_bytes: int
+    apply_available: bool
+    blockers: list[str]
+
+
+class StageStatus(StageCreated):
+    verified: bool
+    tree_sha256: str
+
+
+class PortableStageStatus(TypedDict):
+    ok: bool
+    protocol: str
+    id: str
+    staged: bool
+    verified: bool
+    active_units: list[str]
+    receipt_protocol: str
+    review_sha256: str
+    tree_sha256: str
+    host_archive_sha256: str
+    images_sha256: str
+    image_manifest_sha256: str
+    portable_receipt_sha256: str
+    image_bytes: int
+    backend_supported: bool
+    apply_available: bool
+    blockers: list[str]
+
+
+class PortableMetadataHashes(TypedDict):
+    image_manifest_sha256: str
+    portable_receipt_sha256: str
+
+
+class BaseApplyReview(TypedDict):
+    protocol: str
+    id: str
+    stage_review_sha256: str
+    target_review_sha256: str
+    tree_sha256: str
+    host_archive_sha256: str
+    images_sha256: str
+    image_manifest_sha256: str
+    portable_receipt_sha256: str
+    active_units: list[str]
+    blockers: list[str]

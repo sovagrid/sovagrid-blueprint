@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from deploy.public_web import PublicWeb, PublicWebError
     from deploy.portable_restore_types import (
         ImageContent,
+        PortableMetadataHashes,
         ApplyStatus,
         ApplyPreview,
         ResourcePlan,
@@ -203,7 +204,7 @@ class RestoreAPI(Protocol):
 
     def _portable_metadata_hashes(
         self, exporter: ExporterAPI, identity: str
-    ) -> dict[str, str]: ...
+    ) -> PortableMetadataHashes: ...
 
     def _read_portable_marker(self, root_fd: int, identity: str) -> StageMarker: ...
 
