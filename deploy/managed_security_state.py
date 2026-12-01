@@ -19,7 +19,7 @@ DATABASE = "/var/lib/sovagrid/hub/hub.sqlite"
 # Keep the query identical for the update reader and the quarantined portable
 # restore clone. Both scripts execute it as the unprivileged Hub identity.
 SQL_PROBE = """
-def protected_security_state(db):
+def protected_security_state(db: 'sqlite3.Connection') -> 'list[str]':
     table = db.execute("SELECT type,sql FROM sqlite_master WHERE name='servers'").fetchone()
     if table is None:
         return []

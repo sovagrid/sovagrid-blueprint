@@ -118,6 +118,7 @@ def _script(action: str, *, listen_port: int | None = None, subnet: str | None =
     # the root-owned source before invoking a shell wrapper that is 0644 on
     # Agent-only targets. Stderr is converted to a single allowlisted code.
     return (
+        "from typing import NoReturn\n"
         "import json,os,stat,subprocess,sys\n"
         "argv=" + json.dumps(argv, separators=(",", ":")) + "\n"
         "allowed=set(" + json.dumps(sorted(_CLI_ERRORS), separators=(",", ":")) + ")\n"
@@ -125,7 +126,7 @@ def _script(action: str, *, listen_port: int | None = None, subnet: str | None =
         "'/opt/sovagrid-src/sovagrid-vpn/deploy',"
         "'/opt/sovagrid-src/sovagrid-vpn/sovagrid_vpn')\n"
         "files=(" + json.dumps(CLI) + "," + json.dumps(MODULE) + ")\n"
-        "def emit(code,status):\n"
+        "def emit(code: str,status: int) -> NoReturn:\n"
         " sys.stdout.write(json.dumps({'ok':False,'error':code},separators=(',',':'))+'\\n')\n"
         " raise SystemExit(status)\n"
         "try:\n"

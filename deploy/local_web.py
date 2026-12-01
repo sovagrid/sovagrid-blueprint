@@ -89,7 +89,7 @@ ERRORS = {
 PANEL_HEALTH = r'''
 import json, sys, time, urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *_args, **_kwargs):
+    def redirect_request(self, *_args: object, **_kwargs: object) -> None:
         return None
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 path, behavior = sys.argv[1:3]

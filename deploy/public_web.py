@@ -106,7 +106,7 @@ ERRORS = {
 PUBLIC_HEALTH_SCRIPT = r'''
 import ssl, sys, time, urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
 context = ssl.create_default_context()
 if sys.argv[2] == 'staging':
@@ -132,7 +132,7 @@ sys.exit(1)
 PUBLIC_PANEL_HEALTH_SCRIPT = r'''
 import ssl, sys, time, urllib.error, urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
 origin, environment, panel_path, root_behavior = sys.argv[1:5]
 context = ssl.create_default_context()
@@ -177,7 +177,7 @@ sys.exit(1)
 PUBLIC_SSH_HEALTH_SCRIPT = r'''
 import runpy, ssl, sys, time, urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
 origin, panel_path = sys.argv[1], sys.argv[3]
 probe = runpy.run_path(sys.argv[4])
@@ -214,7 +214,7 @@ sys.exit(1)
 LOCAL_HEALTH_SCRIPT = r'''
 import ssl, sys, time, urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
 deadline = time.monotonic() + 30.0
 context = ssl.create_default_context(cafile=sys.argv[1])

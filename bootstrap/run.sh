@@ -48,11 +48,12 @@ suggest_public_ipv4() {
   command -v python3 >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 || return 0
   python3 -B -I - <<'PY'
 # SOVAGRID_BOOTSTRAP_ADDRESS_SUGGESTION_PY
+from __future__ import annotations
 import ipaddress
 import json
 import subprocess
 
-def single_public_ipv4(interfaces):
+def single_public_ipv4(interfaces: object) -> str:
     addresses = set()
     if not isinstance(interfaces, list):
         return ''
@@ -75,7 +76,7 @@ def single_public_ipv4(interfaces):
                 addresses.add(str(address))
     return next(iter(addresses)) if len(addresses) == 1 else ''
 
-def discover():
+def discover() -> str:
     try:
         reply = subprocess.run(['ip', '-j', '-4', 'address', 'show', 'scope', 'global'],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -151,6 +152,7 @@ public_setup_retry_hint() {
 configure_web() {
 python3 -B -I - "$source_root" "$manifest_sha256" "$public_address" "$panel_path" "$root_behavior" <<'PY'
 # SOVAGRID_BOOTSTRAP_WEB_CONFIGURE_PY
+from __future__ import annotations
 import hashlib
 import importlib.util
 import ipaddress
@@ -166,15 +168,56 @@ ROOT_UID = 0
 COMPONENTS = {'sovagrid-blueprint', 'sovagrid-hub', 'sovagrid-web', 'sovagrid-agent', 'sovagrid-vpn'}
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 
-def unique(pairs):
-    value = {}
+from typing import Callable, Literal, Protocol, TypedDict, cast, overload
+from importlib.machinery import ModuleSpec
+from importlib.abc import Loader
+
+class BundleManifest(TypedDict):
+    format: int
+    components: dict[str, object]
+    sha256: dict[str, str]
+
+class WebConfig(TypedDict, total=False):
+    mode: str
+    address: str
+    acme_environment: str
+    panel_path: str
+    root_behavior: str
+
+class HelperErrorReply(TypedDict):
+    message: str
+
+class HelperReply(TypedDict, total=False):
+    ok: bool
+    enabled: bool
+    config: WebConfig | None
+    expected_state_sha256: str | None
+    source_manifest_sha256: str
+    url: str
+    error: HelperErrorReply
+
+class HelperRequest(TypedDict, total=False):
+    config: WebConfig
+    expected_state_sha256: str | None
+    source_manifest_sha256: str
+
+class HelperCall(Protocol):
+    def __call__(self, helper: str, action: str,
+                 value: HelperRequest | None = None) -> HelperReply: ...
+
+def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
     for key, item in pairs:
         if key in value:
             raise ValueError('повторяющееся поле манифеста')
         value[key] = item
     return value
 
-def checked(path, directory=False, limit=8 * 1024 * 1024):
+@overload
+def checked(path: Path, directory: Literal[False] = False, limit: int = 8 * 1024 * 1024) -> bytes: ...
+@overload
+def checked(path: Path, directory: Literal[True], limit: int = 8 * 1024 * 1024) -> None: ...
+def checked(path: Path, directory: bool = False, limit: int = 8 * 1024 * 1024) -> bytes | None:
     info = path.lstat()
     if (info.st_uid != ROOT_UID or info.st_mode & 0o022 or
             (not stat.S_ISDIR(info.st_mode) if directory else
@@ -187,25 +230,27 @@ def checked(path, directory=False, limit=8 * 1024 * 1024):
         before = os.fstat(stream.fileno())
         raw = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
-    fingerprint = lambda item: (item.st_dev, item.st_ino, item.st_mode, item.st_uid,
-                                item.st_size, item.st_nlink, item.st_mtime_ns, item.st_ctime_ns)
+    fingerprint: Callable[[os.stat_result], tuple[int, ...]] = lambda item: (
+        item.st_dev, item.st_ino, item.st_mode, item.st_uid, item.st_size, item.st_nlink,
+        item.st_mtime_ns, item.st_ctime_ns)
     if len(raw) > limit or fingerprint(info) != fingerprint(before) or fingerprint(before) != fingerprint(after):
         raise ValueError('исходники изменились при проверке')
     return raw
 
-def verify_source(root, expected):
+def verify_source(root: Path, expected: str) -> None:
     checked(root, directory=True)
     raw = checked(root / 'sovagrid-bundle.json', limit=512 * 1024)
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError('этот run.sh закреплён за другим выпуском SovaGrid; используйте run.sh установленной версии или обновите Hub')
-    value = json.loads(raw, object_pairs_hook=unique)
+    value: object = json.loads(raw, object_pairs_hook=unique)
     if (not isinstance(value, dict) or set(value) != {'format', 'components', 'sha256'} or
             type(value['format']) is not int or value['format'] != 1 or
             not isinstance(value['components'], dict) or set(value['components']) != COMPONENTS or
             not isinstance(value['sha256'], dict) or
             set(item.name for item in root.iterdir()) != COMPONENTS | {'sovagrid-bundle.json'}):
         raise ValueError('неверный манифест установленных исходников')
-    for name, digest in value['sha256'].items():
+    manifest = cast('BundleManifest', value)
+    for name, digest in manifest['sha256'].items():
         if (not isinstance(name, str) or len(name) > 240 or
                 re.fullmatch(r'[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)*', name) is None or
                 any(part in ('.', '..') for part in name.split('/')) or
@@ -221,16 +266,16 @@ def verify_source(root, expected):
             if relative == 'sovagrid-bundle.json':
                 continue
             payload = checked(path)
-            if hashlib.sha256(payload).hexdigest() != value['sha256'].get(relative):
+            if hashlib.sha256(payload).hexdigest() != manifest['sha256'].get(relative):
                 raise ValueError('установленные исходники изменены')
             actual.add(relative)
-    if actual != set(value['sha256']):
+    if actual != set(manifest['sha256']):
         raise ValueError('набор установленных исходников изменён')
 
 class HelperError(ValueError):
     pass
 
-def helper_call(root, helper, action, value=None):
+def helper_call(root: Path, helper: str, action: str, value: HelperRequest | None = None) -> HelperReply:
     raw = None if value is None else (json.dumps(value, separators=(',', ':')) + '\n').encode()
     command = [sys.executable, '-B', '-I', str(root / 'sovagrid-blueprint/deploy' / helper), action]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
@@ -247,13 +292,14 @@ def helper_call(root, helper, action, value=None):
             raise HelperError('истекло время настройки Web; проверьте состояние панели перед повтором') from error
     if len(output) > 8192:
         raise HelperError('слишком большой ответ настройки Web')
-    result = json.loads(output, object_pairs_hook=unique)
+    result: object = json.loads(output, object_pairs_hook=unique)
     if process.returncode or not isinstance(result, dict) or result.get('ok') is not True:
-        error = result.get('error', {}) if isinstance(result, dict) else {}
-        raise HelperError(error.get('message', 'настройка Web не завершилась'))
-    return result
+        error_reply = cast('dict[str, str]', result.get('error', {}) if isinstance(result, dict) else {})
+        raise HelperError(error_reply.get('message', 'настройка Web не завершилась'))
+    return cast('HelperReply', result)
 
-def configure(address, requested_path, requested_root, call, validate):
+def configure(address: str, requested_path: str, requested_root: str, call: HelperCall,
+              validate: Callable[[WebConfig], WebConfig]) -> str:
     public_status = call('public_web.py', 'status')
     local_status = call('local_web.py', 'status')
     previous = public_status.get('config') or local_status.get('config') or {}
@@ -264,7 +310,7 @@ def configure(address, requested_path, requested_root, call, validate):
     except ValueError:
         mode = 'dns'
     public = bool(address)
-    config = ({'mode': mode, 'address': address, 'acme_environment': 'production',
+    config: WebConfig = ({'mode': mode, 'address': address, 'acme_environment': 'production',
                'panel_path': panel_path, 'root_behavior': root_behavior} if public else
               {'panel_path': panel_path, 'root_behavior': root_behavior})
     if public:
@@ -290,10 +336,10 @@ def configure(address, requested_path, requested_root, call, validate):
                 if (now_public.get('enabled') or now_local.get('enabled') or
                         now_local['expected_state_sha256'] != expected):
                     raise HelperError('настройки изменены другой операцией')
-                restore = call('local_web.py', 'preview', {'config': local_status['config']})
+                restore = call('local_web.py', 'preview', {'config': cast(WebConfig, local_status['config'])})
                 if restore['expected_state_sha256'] != expected:
                     raise HelperError('настройки изменены другой операцией')
-                call('local_web.py', 'apply', {'config': local_status['config'],
+                call('local_web.py', 'apply', {'config': cast(WebConfig, local_status['config']),
                      'expected_state_sha256': expected,
                      'source_manifest_sha256': restore['source_manifest_sha256']})
             except Exception as rollback_error:
@@ -303,16 +349,16 @@ def configure(address, requested_path, requested_root, call, validate):
         raise
     return (result['url'] if public else 'http://127.0.0.1:8766') + panel_path
 
-def main(argv):
-    root, expected, address, panel_path, root_behavior = argv
-    root = Path(root)
+def main(argv: list[str]) -> str:
+    root_name, expected, address, panel_path, root_behavior = argv
+    root = Path(root_name)
     verify_source(root, expected)
     # The file is imported only after every source byte matches the pinned manifest.
     module_path = root / 'sovagrid-blueprint/deploy/public_web.py'
-    spec = importlib.util.spec_from_file_location('sovagrid_verified_public_web', module_path)
+    spec = cast(ModuleSpec, importlib.util.spec_from_file_location('sovagrid_verified_public_web', module_path))
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    call = lambda helper, action, value=None: helper_call(root, helper, action, value)
+    cast(Loader, spec.loader).exec_module(module)
+    call: HelperCall = lambda helper, action, value=None: helper_call(root, helper, action, value)
     return configure(address, panel_path, root_behavior, call, module.validate_config)
 
 if __name__ == '__main__':
