@@ -6,9 +6,9 @@
 set -Eeuo pipefail
 umask 077
 
-release='server-v1.6.0'
-archive_sha256='fb359417655e97e36b6ad878955c52a89f3927520c99b19ccfa043d1df1df566'
-manifest_sha256='a0eaaf1196917dbfa8178d99b7f1bf3f171eb4d5dad9a83997062b70100328a4'
+release='server-v1.6.1'
+archive_sha256='3f741a29385a8d0e47a47dda6002e898ad18274d56f7c9b17b49a3800f9bd221'
+manifest_sha256='20ddb3e89ce8c9555d3342e29fabe7e1f2157764e301a6879c2cca83c96c2655'
 archive_url="https://github.com/sovagrid/sovagrid-blueprint/releases/download/${release}/SovaGrid-server-source.tar.gz"
 source_root='/opt/sovagrid-src'
 default_path='/sovagrid/monitoring/'
