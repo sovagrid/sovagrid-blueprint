@@ -11,7 +11,8 @@ record lets the next request clean an orphan after process interruption.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, cast
 
 import json
 import os
@@ -23,6 +24,11 @@ import uuid
 from sovagrid_connect.agent_rpc import RPCError, Stage
 from sovagrid_connect.core import ConnectionOptions
 if TYPE_CHECKING:
+    from deploy.web_agent_jobs import WebAgentJobs
+    from deploy.web_agent_types import RouteArguments, RouteCredentialLike, TransportFactory
+    from deploy.web_vpn_types import SourceExpected, SourceReply, SourceStageRecord, TargetIdentity
+    from sovagrid_connect.agent_rpc import AgentRPC
+    from sovagrid_connect.enrollment_types import StageDescriptor
     from deploy.web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
 else:
     from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
@@ -39,7 +45,7 @@ PUBLIC_ERRORS = ERRORS | {"HOST_KEY_CHANGED"}
 
 
 class VpnSourceError(RuntimeError):
-    def __init__(self, code: str):
+    def __init__(self, code: str) -> None:
         self.code = code if code in PUBLIC_ERRORS else "OPERATION_FAILED"
         super().__init__(self.code)
 
@@ -49,7 +55,7 @@ def _canonical(value: object) -> bytes:
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def _unique(pairs):
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -64,14 +70,14 @@ def _uncertain(action: str) -> str:
 
 
 class VpnSourceJobs:
-    def __init__(self, enrollment_jobs, *, journal_path: Path | None = None,
-                 transport_factory=PinnedTargetSSH):
+    def __init__(self, enrollment_jobs: WebAgentJobs, *, journal_path: Path | None = None,
+                 transport_factory: TransportFactory = PinnedTargetSSH) -> None:
         self.jobs = enrollment_jobs
         self.path = (Path(journal_path) if journal_path is not None else
                      enrollment_jobs._bundle_path.parent / "vpn-source-stage.json")
         self.transport_factory = transport_factory
 
-    def _read_stage(self) -> dict | None:
+    def _read_stage(self) -> SourceStageRecord | None:
         parent = self.path.parent
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or \
@@ -122,12 +128,12 @@ class VpnSourceJobs:
                     "/var/tmp/sovagrid-agent-enroll." + value["stage"]["stage_id"] or
                     _canonical(value) != raw):
                 raise ValueError
-            return value
+            return cast("SourceStageRecord", value)
         except (ValueError, TypeError, KeyError, UnicodeError):
             raise VpnSourceError("STATE_CONFLICT") from None
 
-    def _save_stage(self, identity: dict, descriptor: dict) -> None:
-        value = {"protocol": 1, "identity": identity, "stage": descriptor}
+    def _save_stage(self, identity: TargetIdentity, descriptor: StageDescriptor) -> None:
+        value: SourceStageRecord = {"protocol": 1, "identity": identity, "stage": descriptor}
         raw = _canonical(value)
         if len(raw) > 4096 or self._read_stage() is not None:
             raise VpnSourceError("RECOVERY_REQUIRED")
@@ -145,19 +151,19 @@ class VpnSourceJobs:
             if os.path.lexists(path):
                 path.unlink()
 
-    def _fsync_parent(self):
+    def _fsync_parent(self) -> None:
         fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
 
-    def _clear_stage(self):
+    def _clear_stage(self) -> None:
         self._read_stage()
         self.path.unlink()
         self._fsync_parent()
 
-    def _cleanup_orphan(self, rpc, identity: dict) -> None:
+    def _cleanup_orphan(self, rpc: AgentRPC, identity: TargetIdentity) -> None:
         record = self._read_stage()
         if record is None:
             return
@@ -173,7 +179,7 @@ class VpnSourceJobs:
         self._clear_stage()
 
     @staticmethod
-    def _response(raw: bytes, status: int, action: str) -> dict:
+    def _response(raw: bytes, status: int, action: str) -> SourceReply:
         try:
             value = json.loads(raw, object_pairs_hook=_unique)
             if (type(value) is not dict or value.get("protocol") != 1 or
@@ -222,15 +228,15 @@ class VpnSourceJobs:
                 raise ValueError
             if result["protocol"] != 1:
                 raise ValueError
-            return result
+            return cast("SourceReply", result)
         except VpnSourceError:
             raise
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             raise VpnSourceError(_uncertain(action)) from None
 
-    def execute(self, action: str, *, options, fingerprint: str, credential,
-                expected: dict | None = None, maintenance: bool = False,
-                recheck_admin=lambda: None) -> dict:
+    def execute(self, action: str, *, options: ConnectionOptions, fingerprint: str, credential: RouteCredentialLike,
+                expected: SourceExpected | None = None, maintenance: bool = False,
+                recheck_admin: Callable[[], None] = lambda: None) -> SourceReply:
         if (action not in ("preview", "apply", "recover") or type(maintenance) is not bool or
                 maintenance and action != "apply"):
             raise VpnSourceError("INVALID_REQUEST")
@@ -244,9 +250,9 @@ class VpnSourceJobs:
             raise VpnSourceError("INVALID_REQUEST")
         with self.jobs._exclusive():
             bundle = self.jobs._bundle()
-            identity = {"host": options.host, "port": options.port,
+            identity: TargetIdentity = {"host": options.host, "port": options.port,
                         "username": options.user, "fingerprint": fingerprint}
-            route_kwargs = {}
+            route_kwargs: RouteArguments = {}
             jump = getattr(credential, "jump", None)
             if jump is not None:
                 try:
@@ -298,7 +304,7 @@ class VpnSourceJobs:
                         result = self._response(raw, status, action)
                         if action != "recover" and result["source_manifest_sha256"] != stage.source_manifest_sha256:
                             raise VpnSourceError("SOURCE_CHANGED")
-                        if action == "apply" and result["candidate_sha256"] != expected["candidate_sha256"]:
+                        if action == "apply" and result["candidate_sha256"] != cast("SourceExpected", expected)["candidate_sha256"]:
                             raise VpnSourceError("SOURCE_CHANGED")
                         return {**result, "scope": "entered_target", "host": options.host,
                                 "port": options.port, "host_key_fingerprint": fingerprint,

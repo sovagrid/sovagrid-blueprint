@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import grp
 import hashlib
 import importlib.util
 import json
@@ -30,6 +31,12 @@ import sys
 import time
 import urllib.request
 import uuid
+from types import FrameType, ModuleType
+from typing import TYPE_CHECKING, NoReturn, cast
+
+if TYPE_CHECKING:
+    from deploy.hub_only_update_types import ExternalUnitState, HubUpdateState
+    from deploy.promotion_types import PromotionReply
 
 # A first update may execute this helper directly from an immutable staged
 # candidate. Dynamic imports must not create __pycache__ beside signed files.
@@ -173,7 +180,7 @@ FORBIDDEN_MARKERS = (
 )
 
 
-def _module(name: str, filename: str):
+def _module(name: str, filename: str) -> ModuleType:
     file = Path(__file__).with_name(filename)
     spec = importlib.util.spec_from_file_location(name, file)
     if spec is None or spec.loader is None:
@@ -183,9 +190,17 @@ def _module(name: str, filename: str):
     return module
 
 
-common = _module("sovagrid_common_update", "remote_update_worker.py")
-promotion = _module("sovagrid_promotion_update", "promote_agent_only.py")
-local_inventory = _module("sovagrid_local_inventory_update", "local_container_inventory.py")
+if TYPE_CHECKING:
+    from deploy import remote_update_worker as _common
+    from deploy import promote_agent_only as _promotion
+    from deploy import local_container_inventory as _local_inventory
+    common = _common
+    promotion = _promotion
+    local_inventory = _local_inventory
+else:
+    common = _module("sovagrid_common_update", "remote_update_worker.py")
+    promotion = _module("sovagrid_promotion_update", "promote_agent_only.py")
+    local_inventory = _module("sovagrid_local_inventory_update", "local_container_inventory.py")
 
 
 class Refused(Exception):
@@ -211,7 +226,7 @@ def _external() -> str:
     return _hash_file(promotion.BASELINE)
 
 
-def _unit_state(unit: str) -> dict:
+def _unit_state(unit: str) -> common.UnitState:
     return {
         "active": common.command(["systemctl", "is-active", "--quiet", unit], timeout=10,
                                  check=False) == 0,
@@ -220,8 +235,8 @@ def _unit_state(unit: str) -> dict:
     }
 
 
-def _external_runtime() -> dict[str, dict]:
-    result = {}
+def _external_runtime() -> dict[str, ExternalUnitState]:
+    result: dict[str, ExternalUnitState] = {}
     for unit in promotion.UNITS:
         status = _unit_state(unit)
         pid = subprocess.run(["systemctl", "show", "-P", "MainPID", unit],
@@ -231,7 +246,7 @@ def _external_runtime() -> dict[str, dict]:
         # Every active external Agent/SSH unit must still have a running main
         # process. A zero PID with "active" is insufficient for a tunnel.
         need(not status["active"] or current_pid > 1, "EXTERNAL_RUNTIME")
-        result[unit] = {**status, "pid": current_pid}
+        result[unit] = {"active": status["active"], "enabled": status["enabled"], "pid": current_pid}
     return result
 
 
@@ -312,7 +327,7 @@ def _external_apply_idle(own_request_id: str | None = None, *,
     need(own_request_id is None or own_running_seen, "EXTERNAL_APPLY_BUSY")
 
 
-def _check_external_runtime(expected: dict[str, dict]) -> None:
+def _check_external_runtime(expected: dict[str, ExternalUnitState]) -> None:
     """Require the same unit policy and liveness, allowing independent restarts.
 
     The external processes belong to a different installation and can restart
@@ -369,7 +384,7 @@ def _container_health() -> None:
     need(inventory.is_file() and not inventory.is_symlink(), "VPN_INVENTORY")
 
 
-def runtime_supported():
+def runtime_supported() -> bool:
     if sys.platform != 'linux' or sys.version_info < tuple(map(int, SOVAGRID_MIN_PYTHON.split('.'))) or not Path('/proc/self').is_dir() or not Path('/run/systemd/system').is_dir():
         return False
     try:
@@ -389,7 +404,7 @@ def runtime_supported():
         return False
 
 def inspect(*, external_apply_request_id: str | None = None,
-            read_only_uncertain: bool = False) -> tuple[str, dict, dict[str, str], str]:
+            read_only_uncertain: bool = False) -> tuple[str, PromotionReply, dict[str, str], str]:
     need(os.geteuid() == 0, "ROOT")
     need(runtime_supported(), 'UBUNTU')
     external_recovery_dependency = Path(
@@ -436,8 +451,8 @@ def inspect(*, external_apply_request_id: str | None = None,
     need(manifest == state.get("source_manifest_sha256") == state.get("pinned_manifest_sha256"),
          "PROMOTION_PIN")
     need(_external() == state["baseline_sha256"], "EXTERNAL_CHANGED")
-    for unit in ("sovagrid-agent-local.service", "sovagrid-vpn-status.timer"):
-        need(_unit_state(unit)["active"], "LOCAL_SERVICE")
+    for local_unit in ("sovagrid-agent-local.service", "sovagrid-vpn-status.timer"):
+        need(_unit_state(local_unit)["active"], "LOCAL_SERVICE")
     _container_health()
     local = promotion._private_json(promotion.LOCAL)
     uri = "file:/var/lib/sovagrid/hub/hub.sqlite?mode=ro"
@@ -450,7 +465,7 @@ def inspect(*, external_apply_request_id: str | None = None,
     return manifest, state, commits, _hash_file(promotion.BASELINE)
 
 
-def _candidate(archive_sha: str, old_commits: dict[str, str]):
+def _candidate(archive_sha: str, old_commits: dict[str, str]) -> tuple[Path, dict[str, str]]:
     need(SHA.fullmatch(archive_sha) is not None, "HASH")
     need(CANDIDATES.stat().st_dev == SOURCE.stat().st_dev, "FILESYSTEM")
     source, commits = common.candidate_source(archive_sha)
@@ -559,7 +574,7 @@ def _candidate(archive_sha: str, old_commits: dict[str, str]):
 def preview() -> None:
     manifest, state, commits, _ = inspect()
     emit("SG_HUB_ONLY_CURRENT_MANIFEST:" + manifest)
-    emit("SG_HUB_ONLY_LOCAL_SERVER:" + state["local_server_id"])
+    emit("SG_HUB_ONLY_LOCAL_SERVER:" + cast(str, state["local_server_id"]))
     for component in sorted(commits):
         emit("SG_HUB_ONLY_CURRENT_COMMIT:" + component + ":" + commits[component])
     emit("SG_HUB_ONLY_PREFLIGHT:OK")
@@ -607,11 +622,11 @@ def _local_inventory_healthy() -> bool:
             status.get("collector_active") is True and status.get("snapshot_fresh") is True)
 
 
-def _state(folder: Path, value: dict) -> None:
+def _state(folder: Path, value: HubUpdateState) -> None:
     common.state_write(folder, value)
 
 
-def _restore(folder: Path, state: dict) -> bool:
+def _restore(folder: Path, state: HubUpdateState) -> bool:
     """Restore only local managed paths; never write external Agent paths."""
     errors = []
     layout = state.get("snapshot_layout", "legacy")
@@ -761,7 +776,7 @@ def _refresh_local_agent(new_manifest: str) -> None:
     files, hashes = promotion._agent_source_files()
     common.remove_item(promotion.LOCAL_SOURCE)
     promotion._install_agent_source(files, hashes)
-    group = promotion.grp.getgrnam(promotion.LOCAL_USER).gr_gid
+    group = grp.getgrnam(promotion.LOCAL_USER).gr_gid
     old_ca = promotion._read_regular(promotion.LOCAL_CA, 16384)
     new_ca = promotion._read_regular(promotion.LOCAL_HUB_CA_STAGING, 16384)
     if old_ca != new_ca:
@@ -769,7 +784,7 @@ def _refresh_local_agent(new_manifest: str) -> None:
     promotion._save_private(promotion.PIN, {"protocol": 1, "manifest_sha256": new_manifest})
 
 
-def _refresh_local_broker(old_source: Path, units: dict[str, dict]) -> None:
+def _refresh_local_broker(old_source: Path, units: dict[str, common.UnitState]) -> None:
     """Update installed broker units only when they were already installed."""
     changed = False
     for name in (*promotion.LOCAL_TERMINAL_UNITS, *LOCAL_SERVICE_UNITS,
@@ -864,13 +879,13 @@ def _recover_pending() -> None:
             shutil.rmtree(folder)
             continue
         emit("SG_HUB_ONLY_STAGE:RECOVERING")
-        if not _restore(folder, state):
+        if not _restore(folder, cast("HubUpdateState", state)):
             raise Refused("RECOVERY")
         shutil.rmtree(folder)
         raise Refused("RECOVERED")
 
 
-def _automatic_barrier(admission: contextlib.ExitStack):
+def _automatic_barrier(admission: contextlib.ExitStack) -> common._IdleBarrierHolder:
     try:
         return admission.enter_context(common.automatic_idle_barrier())
     except common.UpdateFailure as exc:
@@ -925,11 +940,11 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
         try:
             folder.mkdir(mode=0o700)
             created = True
-            state = {"phase": "preparing", "old_manifest": manifest, "candidate": archive_sha,
+            state: HubUpdateState = {"phase": "preparing", "old_manifest": manifest, "candidate": archive_sha,
                      "snapshot_layout": "external_apply_v1",
                      "images": images, "gateway_before": gateway_before,
                      "units": units, "baseline_sha256": baseline_sha,
-                     "local_server_id": state_before["local_server_id"],
+                     "local_server_id": cast(str, state_before["local_server_id"]),
                      "local_record_sha256": _hash_file(promotion.LOCAL),
                      "local_config_sha256": _hash_file(promotion.LOCAL_CONFIG),
                      "external_runtime": external_runtime}
@@ -953,7 +968,7 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
                      "--filter", "label=com.docker.compose.service=hub"],
                     capture_output=True, text=True, timeout=10, check=True).stdout.strip()
                 need(not running, "CONTAINER_STOP")
-                barrier.assert_held()
+                cast("common._IdleBarrierHolder", barrier).assert_held()
                 admission.close()
             common.command(["systemctl", "stop", "sovagrid-vpn-status.timer",
                             "sovagrid-vpn-status.service"], timeout=40)
@@ -1015,7 +1030,7 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
             restarted_at = int(time.time())
             common.command(["systemctl", "reset-failed", "sovagrid-agent-local.service"], timeout=10)
             common.command(["systemctl", "restart", "sovagrid-agent-local.service"], timeout=60)
-            promotion._wait_local_metric(state_before["local_server_id"], timeout=100, since=restarted_at)
+            promotion._wait_local_metric(cast(str, state_before["local_server_id"]), timeout=100, since=restarted_at)
             if local_inventory_marker.exists() or local_inventory_marker.is_symlink():
                 need(_local_inventory_healthy(), "LOCAL_CONTAINERS_POSTCHECK")
             after_manifest, after_state, after_commits, after_baseline = inspect()
@@ -1055,7 +1070,7 @@ def apply(archive_sha: str, current_manifest: str, *, automatic: bool = False) -
             pass
 
 
-def interrupted(_number, _frame):
+def interrupted(_number: int, _frame: FrameType | None) -> NoReturn:
     common.interrupted(_number, _frame)
 
 

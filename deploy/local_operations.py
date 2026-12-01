@@ -26,12 +26,20 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from deploy.local_operation_types import LocalOperations, LocalRecord, OperationsReply, PendingOperations
 
 sys.dont_write_bytecode = True
-_spec = importlib.util.spec_from_file_location("sovagrid_local_promotion", Path(__file__).with_name("promote_agent_only.py"))
-assert _spec and _spec.loader
-promotion = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(promotion)
+if TYPE_CHECKING:
+    from deploy import promote_agent_only as _promotion
+    promotion = _promotion
+else:
+    _spec = importlib.util.spec_from_file_location("sovagrid_local_promotion", Path(__file__).with_name("promote_agent_only.py"))
+    assert _spec and _spec.loader
+    promotion = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(promotion)
 
 LOCK = Path("/run/sovagrid-promotion.lock")
 SOURCE_AGENT = promotion.SOURCE / "sovagrid-agent/deploy"
@@ -49,21 +57,21 @@ def need(condition: bool, code: str) -> None:
         raise Refused(code)
 
 
-def _operation(value: object) -> dict:
+def _operation(value: object) -> LocalOperations:
     need(isinstance(value, dict) and set(value) == {"protocol", "terminal", "files"} and
          type(value["protocol"]) is int and value["protocol"] == 1 and
          type(value["terminal"]) is bool and type(value["files"]) is bool,
          "STATE")
-    return value
+    return cast("LocalOperations", value)
 
 
-def _ready() -> dict:
+def _ready() -> LocalOperations:
     if not promotion.LOCAL_OPERATIONS.exists() and not promotion.LOCAL_OPERATIONS.is_symlink():
         return {"protocol": 1, "terminal": False, "files": False}
     return _operation(promotion._private_json(promotion.LOCAL_OPERATIONS))
 
 
-def _revision(saved: dict, current: dict) -> str:
+def _revision(saved: LocalRecord, current: LocalOperations) -> str:
     """Opaque compare-and-swap value bound to the installed local Hub."""
     payload = {"protocol": 1, "server_id": saved["server_id"],
                "source_manifest_sha256": promotion._source_manifest_sha256(),
@@ -72,7 +80,7 @@ def _revision(saved: dict, current: dict) -> str:
                           .encode("ascii")).hexdigest()
 
 
-def _pending() -> dict | None:
+def _pending() -> PendingOperations | None:
     path = promotion.LOCAL_OPERATIONS_PENDING
     need(not path.is_symlink(), "STATE")
     if not path.exists():
@@ -82,7 +90,7 @@ def _pending() -> dict | None:
          value["protocol"] == 1, "STATE")
     _operation(value["previous"])
     _operation(value["target"])
-    return value
+    return cast("PendingOperations", value)
 
 
 def _lock() -> int:
@@ -99,7 +107,7 @@ def _lock() -> int:
         raise
 
 
-def _preflight(*, pending: bool = False) -> tuple[dict, dict]:
+def _preflight(*, pending: bool = False) -> tuple[LocalRecord, object]:
     need(os.geteuid() == 0, "ROOT")
     baseline = promotion._private_json(promotion.BASELINE)
     need(promotion.capture_external() == baseline, "EXTERNAL_CHANGED")
@@ -116,7 +124,7 @@ def _preflight(*, pending: bool = False) -> tuple[dict, dict]:
          re.fullmatch(r"[0-9a-f]{64}", saved["token_sha256"]) is not None and
          saved["commands"] is True,
          "COMMANDS_REQUIRED")
-    need(str(uuid.UUID(saved["server_id"])) == saved["server_id"] and
+    need(str(uuid.UUID(cast(str, saved["server_id"]))) == saved["server_id"] and
          hashlib.sha256(promotion._read_regular(promotion.LOCAL_TOKEN, 256).strip()).hexdigest() ==
          saved["token_sha256"], "LOCAL_IDENTITY")
     with sqlite3.connect("file:/var/lib/sovagrid/hub/hub.sqlite?mode=ro", uri=True, timeout=2) as db:
@@ -124,7 +132,7 @@ def _preflight(*, pending: bool = False) -> tuple[dict, dict]:
         row = db.execute("SELECT remote_commands_enabled FROM servers WHERE id=?",
                          (saved["server_id"],)).fetchone()
     need(row == (1,), "COMMANDS_REQUIRED")
-    return saved, baseline
+    return cast("LocalRecord", saved), baseline
 
 
 def _verified_unit(name: str) -> bytes:
@@ -195,7 +203,7 @@ def _cmd(*args: str) -> None:
                    stderr=subprocess.DEVNULL, check=True, timeout=50)
 
 
-def _apply_target(saved: dict, previous: dict, target: dict) -> None:
+def _apply_target(saved: LocalRecord, previous: LocalOperations, target: LocalOperations) -> None:
     units = ({name: _verified_unit(name) for name in promotion.LOCAL_TERMINAL_UNITS}
              if target["terminal"] or previous["terminal"] or
              any((SYSTEMD / name).exists() or (SYSTEMD / name).is_symlink()
@@ -245,7 +253,7 @@ def _apply_target(saved: dict, previous: dict, target: dict) -> None:
         _ensure_workspace()
 
 
-def _complete(saved: dict, baseline: dict, previous: dict, target: dict) -> None:
+def _complete(saved: LocalRecord, baseline: object, previous: LocalOperations, target: LocalOperations) -> None:
     try:
         _apply_target(saved, previous, target)
         need(promotion.capture_external() == baseline, "EXTERNAL_CHANGED")
@@ -286,7 +294,7 @@ def _recover() -> None:
          promotion.capture_external() == baseline, "RECOVERY_POSTCHECK")
 
 
-def preview() -> dict:
+def preview() -> OperationsReply:
     pending = _pending()
     if pending is not None:
         return {"protocol": 1, "phase": "recovery_required", "current": pending["previous"],
@@ -300,7 +308,7 @@ def preview() -> dict:
             "state_revision": _revision(saved, current)}
 
 
-def change(feature: str, enabled: bool, *, expected_state: str | None = None) -> dict:
+def change(feature: str, enabled: bool, *, expected_state: str | None = None) -> OperationsReply:
     need(feature in FEATURES, "FEATURE")
     need(expected_state is None or (isinstance(expected_state, str) and
          STATE_REVISION.fullmatch(expected_state) is not None), "EXPECTED_STATE")
@@ -315,7 +323,7 @@ def change(feature: str, enabled: bool, *, expected_state: str | None = None) ->
         previous = _ready()
         if expected_state is not None:
             need(_revision(saved, previous) == expected_state, "STATE_CHANGED")
-        target = {**previous, feature: enabled}
+        target = cast("LocalOperations", {**previous, feature: enabled})
         if target != previous:
             promotion._save_private(promotion.LOCAL_OPERATIONS_PENDING,
                                     {"protocol": 1, "previous": previous, "target": target})
@@ -325,7 +333,7 @@ def change(feature: str, enabled: bool, *, expected_state: str | None = None) ->
                 "state_revision": _revision(saved, target)}
 
 
-def recover() -> dict:
+def recover() -> OperationsReply:
     with contextlib.ExitStack() as locks:
         locks.callback(os.close, _lock())
         locks.callback(os.close, promotion._service_setup_lock())

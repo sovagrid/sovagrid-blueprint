@@ -9,7 +9,7 @@ bridge never accepts a command, path, unit, interface, or profile from Web.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import json
 import re
@@ -17,6 +17,10 @@ import re
 from sovagrid_connect.agent_rpc import RPCError
 from sovagrid_connect.core import ConnectionOptions
 if TYPE_CHECKING:
+    from deploy.web_agent_jobs import WebAgentJobs
+    from deploy.web_agent_types import RouteArguments, RouteCredentialLike, TransportFactory
+    from deploy.web_vpn_types import WireguardReply, WireguardExpected
+    from sovagrid_connect.agent_rpc import AgentRPC
     from deploy.web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
 else:
     from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
@@ -53,12 +57,12 @@ _ERRORS = frozenset({
 
 
 class WireguardControlError(RuntimeError):
-    def __init__(self, code: str):
+    def __init__(self, code: str) -> None:
         self.code = code if code in _ERRORS else "OPERATION_FAILED"
         super().__init__(self.code)
 
 
-def _unique(pairs):
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -86,7 +90,7 @@ def _script(action: str, state_revision: str | None = None) -> str:
             ";runpy.run_path(" + json.dumps(CLI) + ",run_name='__main__')")
 
 
-def _response(raw: bytes, status: int, action: str) -> dict:
+def _response(raw: bytes, status: int, action: str) -> WireguardReply:
     if not raw or len(raw) > _MAX_OUTPUT or type(status) is not int:
         raise WireguardControlError("OPERATION_FAILED")
     try:
@@ -129,7 +133,7 @@ def _response(raw: bytes, status: int, action: str) -> dict:
                     value["reason"] = _safe_reason(value["reason"])
                 elif value["can_apply"] is not True:
                     raise ValueError
-                return {key: item for key, item in value.items() if key != "ok"}
+                return cast("WireguardReply", {key: item for key, item in value.items() if key != "ok"})
             degraded = {"schema_version", "action", "writes", "can_apply", "reason"}
             if keys not in (degraded, degraded | {"pending_recovery"}) or \
                     type(value["schema_version"]) is not int or value["schema_version"] != 1 or \
@@ -156,7 +160,7 @@ def _response(raw: bytes, status: int, action: str) -> dict:
         elif (set(value) != {"ok", "action", "changed"} or
               value["action"] != "recovered" or type(value["changed"]) is not bool):
             raise ValueError
-        return {key: item for key, item in value.items() if key != "ok"}
+        return cast("WireguardReply", {key: item for key, item in value.items() if key != "ok"})
     except WireguardControlError:
         raise
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
@@ -164,18 +168,18 @@ def _response(raw: bytes, status: int, action: str) -> dict:
 
 
 class WireguardControlJobs:
-    def __init__(self, enrollment_jobs, *, transport_factory=PinnedTargetSSH):
+    def __init__(self, enrollment_jobs: WebAgentJobs, *, transport_factory: TransportFactory = PinnedTargetSSH) -> None:
         self.jobs = enrollment_jobs
         self.transport_factory = transport_factory
 
     @staticmethod
-    def _invoke(rpc, action: str, state_revision: str | None = None) -> dict:
+    def _invoke(rpc: AgentRPC, action: str, state_revision: str | None = None) -> WireguardReply:
         raw, status = rpc._exchange(_script(action, state_revision), (),
                                      540 if action == "apply" else 360 if action == "recover" else 60)
         return _response(raw, status, action)
 
-    def execute(self, action: str, *, options, fingerprint: str, credential,
-                expected: dict | None = None, confirm: bool | None = None) -> dict:
+    def execute(self, action: str, *, options: ConnectionOptions, fingerprint: str, credential: RouteCredentialLike,
+                expected: WireguardExpected | None = None, confirm: bool | None = None) -> WireguardReply:
         if action not in ("preview", "apply", "recover"):
             raise WireguardControlError("INVALID_REQUEST")
         if action == "apply":
@@ -187,7 +191,7 @@ class WireguardControlJobs:
                 (action == "recover" and confirm is not True):
             raise WireguardControlError("INVALID_REQUEST")
         jump = getattr(credential, "jump", None)
-        route_kwargs = {}
+        route_kwargs: RouteArguments = {}
         if jump is not None:
             try:
                 reviewed_jump = ConnectionOptions(host=jump["host"],
@@ -211,14 +215,14 @@ class WireguardControlJobs:
                     rpc.preflight()  # establishes root or sudo -n, never an interactive sudo prompt
                     if action == "apply":
                         current = self._invoke(rpc, "preview")
-                        if (current.get("state_revision") != expected["state_revision"] or
-                                current.get("source_revision") != expected["source_revision"]):
+                        if (current.get("state_revision") != cast("WireguardExpected", expected)["state_revision"] or
+                                current.get("source_revision") != cast("WireguardExpected", expected)["source_revision"]):
                             raise WireguardControlError("STALE_PREVIEW")
                         if not current["can_apply"]:
                             raise WireguardControlError(current.get("reason", "OPERATION_FAILED"))
                     try:
                         result = self._invoke(rpc, action,
-                            expected["state_revision"] if action == "apply" else None)
+                            cast("WireguardExpected", expected)["state_revision"] if action == "apply" else None)
                     except RPCError:
                         raise WireguardControlError(
                             "APPLY_UNCERTAIN" if action == "apply" else
@@ -228,7 +232,7 @@ class WireguardControlJobs:
                             raise WireguardControlError(
                                 "APPLY_UNCERTAIN" if action == "apply" else "RECOVERY_UNCERTAIN") from None
                         raise
-                    if action == "apply" and result["source_revision"] != expected["source_revision"]:
+                    if action == "apply" and result["source_revision"] != cast("WireguardExpected", expected)["source_revision"]:
                         raise WireguardControlError("APPLY_UNCERTAIN")
                     return {"protocol": 1, "scope": "entered_target", "host": options.host,
                             "port": options.port, "host_key_fingerprint": fingerprint,

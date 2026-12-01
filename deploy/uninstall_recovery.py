@@ -3,7 +3,8 @@
 """Resume checked file removal after the Hub and all its Agents have stopped."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast, overload
 
 import hashlib
 import json
@@ -31,31 +32,57 @@ class RecoveryError(RuntimeError):
     pass
 
 
+class PathEntry(TypedDict):
+    path: str
+    identity: list[int]
+
+
+class UnitEntry(PathEntry):
+    sha256: str
+
+
+class RetainedEntry(PathEntry):
+    destination: str
+
+
+class RecoveryState(TypedDict):
+    version: int
+    external: object
+    units: list[UnitEntry]
+    roots: list[PathEntry]
+    retained: list[RetainedEntry]
+
+
+class CommandExecutor(Protocol):
+    def __call__(self, *argv: str, timeout: int = 60) -> bytes: ...
+
+
 def require(value: object, message: str) -> None:
     if not value:
         raise RecoveryError(message)
 
 
-def identity(path):
+def identity(path: Path) -> list[int]:
     info = path.lstat()
     return [info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode]
 
 
-def entry(path):
+def entry(path: Path) -> PathEntry:
     return {'path': str(path), 'identity': identity(path)}
 
 
-def digest(path):
+def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prepare(units, roots, retained, backups, external):
+def prepare(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Path],
+            backups: Path, external: object) -> RecoveryState:
     suffix = secrets.token_hex(12)
     moves = [(path, backups.parent.parent / f'sovagrid-workspaces-retained-{suffix}' / path.name)
              for path in retained]
     if os.path.lexists(backups):
         moves.append((backups, backups.parent.parent / f'sovagrid-backups-retained-{suffix}' / backups.name))
-    state = {'version': 1, 'external': external,
+    state: RecoveryState = {'version': 1, 'external': external,
              'units': [{**entry(path), 'sha256': digest(path)} for path in units],
              'roots': [entry(path) for path in roots],
              'retained': [{**entry(path), 'destination': str(destination)} for path, destination in moves]}
@@ -73,7 +100,7 @@ def prepare(units, roots, retained, backups, external):
     return state
 
 
-def sync_state_directory():
+def sync_state_directory() -> None:
     descriptor = os.open(STATE.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
@@ -81,17 +108,26 @@ def sync_state_directory():
         os.close(descriptor)
 
 
-def read_state():
+def read_state() -> RecoveryState:
     raw = installed.public_path(str(STATE), private=True, limit=1024 * 1024)
     state = json.loads(raw)
     require(type(state) is dict and state.get('version') == 1 and
             set(state) == {'version', 'external', 'units', 'roots', 'retained'},
             'Неверный журнал удаления')
-    return state
+    return cast(RecoveryState, state)
 
 
-def existing(record, *, key='path'):
-    path = Path(record[key])
+@overload
+def existing(record: PathEntry, *, key: Literal['path'] = 'path') -> Path | None: ...
+
+
+@overload
+def existing(record: RetainedEntry, *, key: Literal['destination']) -> Path | None: ...
+
+
+def existing(record: PathEntry | RetainedEntry, *,
+             key: Literal['path', 'destination'] = 'path') -> Path | None:
+    path = Path(cast(RetainedEntry, record)['destination'] if key == 'destination' else record['path'])
     require(path.is_absolute() and path != Path('/') and '..' not in path.parts,
             'Небезопасный путь в журнале удаления')
     if not os.path.lexists(path):
@@ -100,14 +136,14 @@ def existing(record, *, key='path'):
     return path
 
 
-def recheck_external(external):
+def recheck_external(external: object) -> None:
     if external is not None:
         actual = promotion.capture_external(check_runtime=False)
         require(json.dumps(actual, sort_keys=True) == json.dumps(external, sort_keys=True),
                 'Исходный Agent или его SSH-туннель изменились')
 
 
-def complete(state, execute):
+def complete(state: RecoveryState, execute: CommandExecutor) -> None:
     recheck_external(state['external'])
     units = []
     for record in state['units']:
@@ -124,11 +160,11 @@ def complete(state, execute):
     retain = [Path(record['path']) for record in state['retained']]
     require(not any(mount.is_relative_to(root) for mount in mounts for root in (*roots, *retain)),
             'Точка монтирования в каталоге SovaGrid появилась после остановки Hub')
-    for record in state['retained']:
-        origin = existing(record)
-        destination = Path(record['destination'])
+    for retained_record in state['retained']:
+        origin = existing(retained_record)
+        destination = Path(retained_record['destination'])
         if origin is None:
-            require(existing(record, key='destination') is not None, 'Сохраняемый каталог исчез')
+            require(existing(retained_record, key='destination') is not None, 'Сохраняемый каталог исчез')
         else:
             require(not os.path.lexists(destination), f'Путь сохранения уже занят: {destination}')
             destination.parent.mkdir(mode=0o700, exist_ok=True)

@@ -24,14 +24,23 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from deploy.local_operation_types import InventoryHealth, InventoryPending, InventoryReply, LocalRecord
 
 sys.dont_write_bytecode = True
-_spec = importlib.util.spec_from_file_location(
-    "sovagrid_local_operations", Path(__file__).with_name("local_operations.py"))
-assert _spec and _spec.loader
-operations = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(operations)
-promotion = operations.promotion
+if TYPE_CHECKING:
+    from deploy import local_operations as _operations
+    operations = _operations
+    promotion = operations.promotion
+else:
+    _spec = importlib.util.spec_from_file_location(
+        "sovagrid_local_operations", Path(__file__).with_name("local_operations.py"))
+    assert _spec and _spec.loader
+    operations = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(operations)
+    promotion = operations.promotion
 
 STATE = promotion.STATE_DIR / "local-container-inventory.json"
 PENDING = promotion.STATE_DIR / "local-container-inventory-pending.json"
@@ -64,7 +73,7 @@ def _record(path: Path) -> bool:
     return True
 
 
-def _pending() -> dict | None:
+def _pending() -> InventoryPending | None:
     need(not PENDING.is_symlink(), "PENDING")
     if not PENDING.exists():
         return None
@@ -75,7 +84,7 @@ def _pending() -> dict | None:
          value["previous"] != value["target"] and
          isinstance(value["manifest_sha256"], str) and
          REVISION.fullmatch(value["manifest_sha256"]) is not None, "PENDING")
-    return value
+    return cast("InventoryPending", value)
 
 
 def _source() -> str:
@@ -107,7 +116,7 @@ def _identity() -> int:
     return group.gr_gid
 
 
-def _preflight(*, pending: bool = False) -> tuple[dict, dict, str, int]:
+def _preflight(*, pending: bool = False) -> tuple[LocalRecord, object, str, int]:
     need(os.geteuid() == 0, "ROOT")
     baseline = promotion._private_json(promotion.BASELINE)
     need(promotion.capture_external() == baseline, "EXTERNAL_CHANGED")
@@ -123,13 +132,13 @@ def _preflight(*, pending: bool = False) -> tuple[dict, dict, str, int]:
          isinstance(saved["token_sha256"], str) and
          REVISION.fullmatch(saved["token_sha256"]) is not None and
          type(saved["commands"]) is bool, "LOCAL_IDENTITY")
-    need(str(uuid.UUID(saved["server_id"])) == saved["server_id"] and
+    need(str(uuid.UUID(cast(str, saved["server_id"]))) == saved["server_id"] and
          hashlib.sha256(promotion._read_regular(promotion.LOCAL_TOKEN, 256).strip()).hexdigest() ==
          saved["token_sha256"], "LOCAL_IDENTITY")
     gid = _identity()
     if not pending:
         need(promotion._unit_active(promotion.LOCAL_UNIT.name), "LOCAL_AGENT_INACTIVE")
-    return saved, baseline, digest, gid
+    return cast("LocalRecord", saved), baseline, digest, gid
 
 
 def _unit_bytes() -> dict[str, bytes]:
@@ -180,7 +189,7 @@ def _snapshot_fresh(gid: int) -> bool:
         return False
 
 
-def _physical(enabled: bool, gid: int) -> dict:
+def _physical(enabled: bool, gid: int) -> InventoryHealth:
     marker = _record(STATE)
     need(marker == enabled, "STATE_CHANGED")
     paths = [operations.SYSTEMD / name for name in UNITS]
@@ -198,21 +207,21 @@ def _physical(enabled: bool, gid: int) -> dict:
     return {"collector_active": active, "snapshot_fresh": _snapshot_fresh(gid) if enabled else False}
 
 
-def _revision(saved: dict, digest: str, enabled: bool) -> str:
+def _revision(saved: LocalRecord, digest: str, enabled: bool) -> str:
     value = {"protocol": 1, "local_server_id": saved["server_id"],
              "manifest_sha256": digest, "enabled": enabled}
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"))
                           .encode("ascii")).hexdigest()
 
 
-def _state(saved: dict, digest: str, enabled: bool, health: dict) -> dict:
+def _state(saved: LocalRecord, digest: str, enabled: bool, health: InventoryHealth) -> InventoryReply:
     return {"protocol": 1, "phase": "ready", "enabled": enabled,
             "manifest_sha256": digest, "local_server_id": saved["server_id"],
             "external_agent_preserved": True, "state_revision": _revision(saved, digest, enabled),
-            **health}
+            "collector_active": health["collector_active"], "snapshot_fresh": health["snapshot_fresh"]}
 
 
-def preview() -> dict:
+def preview() -> InventoryReply:
     pending = _pending()
     if pending is not None:
         saved, baseline, digest, _ = _preflight(pending=True)
@@ -293,7 +302,7 @@ def _recover_locked() -> None:
     PENDING.unlink()
 
 
-def change(enabled: bool, *, expected_state: str) -> dict:
+def change(enabled: bool, *, expected_state: str) -> InventoryReply:
     need(type(enabled) is bool and isinstance(expected_state, str) and
          REVISION.fullmatch(expected_state) is not None, "ARGS")
     with contextlib.ExitStack() as stack:
@@ -333,7 +342,7 @@ def change(enabled: bool, *, expected_state: str) -> dict:
             raise Refused("ROLLED_BACK") from original
 
 
-def recover() -> dict:
+def recover() -> InventoryReply:
     with contextlib.ExitStack() as stack:
         stack.callback(os.close, operations._lock())
         stack.callback(os.close, promotion._service_setup_lock())

@@ -10,7 +10,7 @@ this bridge.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import ipaddress
 import json
@@ -19,6 +19,10 @@ import re
 from sovagrid_connect.agent_rpc import RPCError
 from sovagrid_connect.core import ConnectionOptions
 if TYPE_CHECKING:
+    from deploy.web_agent_jobs import WebAgentJobs
+    from deploy.web_agent_types import RouteArguments, RouteCredentialLike, TransportFactory
+    from deploy.web_vpn_types import AmneziaReply
+    from sovagrid_connect.agent_rpc import AgentRPC
     from deploy.web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
 else:
     from web_agent_target_ssh import HostKeyChanged, PinnedTargetSSH, TargetSSHError
@@ -58,12 +62,12 @@ _DEGRADED_PREVIEW = frozenset({
 
 
 class AmneziaProvisionError(RuntimeError):
-    def __init__(self, code: str):
+    def __init__(self, code: str) -> None:
         self.code = code if code in _ERRORS else "OPERATION_FAILED"
         super().__init__(self.code)
 
 
-def _unique(pairs):
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -147,7 +151,7 @@ def _script(action: str, *, listen_port: int | None = None, subnet: str | None =
     )
 
 
-def _response(raw: bytes, status: int, action: str) -> dict:
+def _response(raw: bytes, status: int, action: str) -> AmneziaReply:
     if type(raw) is not bytes or not raw or len(raw) > _MAX_OUTPUT or type(status) is not int:
         raise AmneziaProvisionError(_uncertain(action))
     try:
@@ -168,7 +172,7 @@ def _response(raw: bytes, status: int, action: str) -> dict:
                         value.get("container") != "amnezia-awg2" or value.get("can_apply") is not False or
                         type(value.get("reason")) is not str or value["reason"] not in _PREVIEW_REASONS):
                     raise ValueError
-                return value
+                return cast("AmneziaReply", value)
             if fields not in (_FULL_PREVIEW, _FULL_PREVIEW | {"reason"}):
                 raise ValueError
             if (type(value.get("schema_version")) is not int or value["schema_version"] != 1 or
@@ -186,7 +190,7 @@ def _response(raw: bytes, status: int, action: str) -> dict:
                     type(value["reason"]) is not str or value["reason"] not in _PREVIEW_REASONS)) or \
                     ("reason" not in value and value["can_apply"] is not True):
                 raise ValueError
-            return value
+            return cast("AmneziaReply", value)
         if action == "apply":
             if (set(value) != {"schema_version", "action", "target", "container", "container_id",
                                "image_id", "listen_port", "subnet", "route_mode", "recovery_required"} or
@@ -200,7 +204,7 @@ def _response(raw: bytes, status: int, action: str) -> dict:
                 _target(value.get("listen_port"), value.get("subnet"), value.get("route_mode"))
             except AmneziaProvisionError:
                 raise ValueError from None
-            return value
+            return cast("AmneziaReply", value)
         if (set(value) not in ({"schema_version", "action", "changed", "installed"},
                                {"schema_version", "action", "changed", "installed", "container_id"}) or
                 type(value.get("schema_version")) is not int or value["schema_version"] != 1 or
@@ -209,7 +213,7 @@ def _response(raw: bytes, status: int, action: str) -> dict:
                 ("container_id" in value and
                  (type(value["container_id"]) is not str or SHA.fullmatch(value["container_id"]) is None))):
             raise ValueError
-        return value
+        return cast("AmneziaReply", value)
     except AmneziaProvisionError:
         raise
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
@@ -217,30 +221,33 @@ def _response(raw: bytes, status: int, action: str) -> dict:
 
 
 class AmneziaProvisionJobs:
-    def __init__(self, enrollment_jobs, *, transport_factory=PinnedTargetSSH):
+    def __init__(self, enrollment_jobs: WebAgentJobs, *, transport_factory: TransportFactory = PinnedTargetSSH) -> None:
         self.jobs = enrollment_jobs
         self.transport_factory = transport_factory
 
     @staticmethod
-    def _invoke(rpc, action: str, *, listen_port: int | None = None,
+    def _invoke(rpc: AgentRPC, action: str, *, listen_port: int | None = None,
                 subnet: str | None = None, route_mode: str | None = None,
-                expected_state: str | None = None) -> dict:
+                expected_state: str | None = None) -> AmneziaReply:
         raw, status = rpc._exchange(_script(action, listen_port=listen_port, subnet=subnet,
                                             route_mode=route_mode, expected_state=expected_state), (),
                                      {"preview": 45, "apply": 330, "recover": 80}[action])
         return _response(raw, status, action)
 
-    def execute(self, action: str, *, options, fingerprint: str, credential,
+    def execute(self, action: str, *, options: ConnectionOptions, fingerprint: str, credential: RouteCredentialLike,
                 listen_port: object = None, subnet: object = None, route_mode: object = None,
-                expected_state: object = None, confirm: object = None) -> dict:
+                expected_state: object = None, confirm: object = None) -> AmneziaReply:
         if action not in ("preview", "apply", "recover"):
             raise AmneziaProvisionError("INVALID_REQUEST")
+        port: int | None = None
+        network: str | None = None
+        route: str | None = None
         if action == "recover":
             if confirm is not True or any(value is not None for value in
                                           (listen_port, subnet, route_mode, expected_state)):
                 raise AmneziaProvisionError("INVALID_REQUEST")
         else:
-            _target(listen_port, subnet, route_mode)
+            port, network, route = _target(listen_port, subnet, route_mode)
             if action == "apply":
                 if (confirm is not True or type(expected_state) is not str or
                         SHA.fullmatch(expected_state) is None):
@@ -248,7 +255,7 @@ class AmneziaProvisionJobs:
             elif confirm is not None or expected_state is not None:
                 raise AmneziaProvisionError("INVALID_REQUEST")
         jump = getattr(credential, "jump", None)
-        route_kwargs = {}
+        route_kwargs: RouteArguments = {}
         if jump is not None:
             try:
                 reviewed_jump = ConnectionOptions(host=jump["host"],
@@ -271,16 +278,16 @@ class AmneziaProvisionJobs:
                     rpc = transport.target_rpc(transport.options)
                     rpc.preflight()
                     if action == "apply":
-                        current = self._invoke(rpc, "preview", listen_port=listen_port,
-                                               subnet=subnet, route_mode=route_mode)
+                        current = self._invoke(rpc, "preview", listen_port=port,
+                                               subnet=network, route_mode=route)
                         if not current["can_apply"]:
                             raise AmneziaProvisionError(current.get("reason", "OPERATION_FAILED"))
                         if current.get("state_revision") != expected_state:
                             raise AmneziaProvisionError("STALE_PREVIEW")
                     try:
-                        result = self._invoke(rpc, action, listen_port=listen_port,
-                                              subnet=subnet, route_mode=route_mode,
-                                              expected_state=expected_state)
+                        result = self._invoke(rpc, action, listen_port=port,
+                                              subnet=network, route_mode=route,
+                                              expected_state=cast(str | None, expected_state))
                     except RPCError:
                         raise AmneziaProvisionError(
                             "APPLY_UNCERTAIN" if action == "apply" else

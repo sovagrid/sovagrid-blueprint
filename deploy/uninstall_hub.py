@@ -4,7 +4,13 @@
 """Review and remove a managed Hub installation and its enrolled Agents."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from deploy.remote_agent_types import BundleManifest, EnrollmentState, HubEnrollment
+    from deploy.uninstall_types import AgentIdentity, RemovalReply, RemovalRequest, SSHUser
+    from sovagrid_connect.enrollment_records import EnrollmentRecord
 
 import argparse
 import ast
@@ -24,27 +30,33 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 if TYPE_CHECKING:
-    from deploy import remote_agent as enrollment
+    from deploy import remote_agent as _enrollment
+    enrollment = _enrollment
 else:
     import remote_agent as enrollment
 if TYPE_CHECKING:
-    from deploy import remote_update_worker as installed
+    from deploy import remote_update_worker as _installed
+    installed = _installed
 else:
     import remote_update_worker as installed
 if TYPE_CHECKING:
-    from deploy import managed_monitoring as monitoring
+    from deploy import managed_monitoring as _monitoring
+    monitoring = _monitoring
 else:
     import managed_monitoring as monitoring
 if TYPE_CHECKING:
-    from deploy import uninstall_agent as agent_uninstall
+    from deploy import uninstall_agent as _agent_uninstall
+    agent_uninstall = _agent_uninstall
 else:
     import uninstall_agent as agent_uninstall
 if TYPE_CHECKING:
-    from deploy import uninstall_hub_only as hub_only
+    from deploy import uninstall_hub_only as _hub_only
+    hub_only = _hub_only
 else:
     import uninstall_hub_only as hub_only
 if TYPE_CHECKING:
-    from deploy import uninstall_recovery as recovery
+    from deploy import uninstall_recovery as _recovery
+    recovery = _recovery
 else:
     import uninstall_recovery as recovery
 if TYPE_CHECKING:
@@ -82,12 +94,12 @@ class UninstallError(RuntimeError):
     pass
 
 
-def need(condition, description):
+def need(condition: object, description: str) -> None:
     if not condition:
         raise UninstallError(description)
 
 
-def execute(*argv, timeout=60):
+def execute(*argv: str, timeout: int = 60) -> bytes:
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, check=False, timeout=timeout)
     need(result.returncode == 0, f'Ошибка команды {argv[0]} {argv[1]}')
@@ -101,12 +113,13 @@ class Agent:
     ssh_key_fingerprint: str
     name: str
 
-    def payload(self):
-        return {field: getattr(self, field) for field in
-                ('enrollment_id', 'server_id', 'ssh_key_fingerprint')}
+    def payload(self) -> AgentIdentity:
+        return {'enrollment_id': self.enrollment_id, 'server_id': self.server_id,
+                'ssh_key_fingerprint': self.ssh_key_fingerprint}
 
 
-def installed_agents(db, ledger, *, local_id=None):
+def installed_agents(db: sqlite3.Connection, ledger: enrollment.Enrollment, *,
+                     local_id: str | None = None) -> list[Agent]:
     """Require agreement between the Hub database and the root tunnel ledger."""
     state = ledger.hub_state()
     if state:
@@ -130,11 +143,12 @@ def installed_agents(db, ledger, *, local_id=None):
              'Не удалось подтвердить зарегистрированный Agent. Восстановите установку в панели.')
         enrollment.canonical_uuid(identity)
         enrollment.canonical_uuid(server)
+        entry = cast('HubEnrollment', entry)
         result.append(Agent(identity, server, entry['ssh_key_fingerprint'], name))
     return result
 
 
-def ssh_user():
+def ssh_user() -> SSHUser:
     user = pwd.getpwnam(os.environ.get('SUDO_USER') or 'root')
     return {'user': user.pw_uid, 'group': user.pw_gid,
             'extra_groups': os.getgrouplist(user.pw_name, user.pw_gid),
@@ -142,9 +156,11 @@ def ssh_user():
                     'LOGNAME': user.pw_name, 'SSH_ASKPASS_REQUIRE': 'never'}}
 
 
-def agent_rpc(agent, route, action, revision=None):
+def agent_rpc(agent: Agent, route: str, action: str,
+              revision: str | None = None) -> RemovalReply:
     need(ALIAS.fullmatch(route), 'Укажите имя SSH-профиля из ~/.ssh/config')
-    request = agent.payload()
+    request: RemovalRequest = {'enrollment_id': agent.enrollment_id, 'server_id': agent.server_id,
+                                   'ssh_key_fingerprint': agent.ssh_key_fingerprint}
     if revision is not None:
         request['expected_revision'] = revision
     encoded = base64.urlsafe_b64encode(json.dumps(request).encode()).decode().rstrip('=')
@@ -165,11 +181,11 @@ def agent_rpc(agent, route, action, revision=None):
          enrollment.SHA.fullmatch(reply['revision']) and
          (revision is None or reply['revision'] == revision),
          f'SSH-профиль {route} не подтвердил ожидаемый Agent')
-    return reply
+    return cast('RemovalReply', reply)
 
 
-def reviewed_units(manifest, layout=None):
-    tracked = {}
+def reviewed_units(manifest: BundleManifest, layout: hub_only.HubOnly | None = None) -> list[Path]:
+    tracked: dict[str, set[str]] = {}
     for name, digest in manifest['sha256'].items():
         candidate = Path(name)
         if candidate.parent.name == 'deploy' and UNIT.fullmatch(candidate.name):
@@ -207,7 +223,7 @@ def reviewed_units(manifest, layout=None):
     return result
 
 
-def reviewed_routing(manifest):
+def reviewed_routing(manifest: BundleManifest) -> tuple[bytes, bytes, bytes] | None:
     if not os.path.lexists(ROUTING_POLICY):
         return None
     # A completed ownership record identifies the optional SovaGrid boot
@@ -240,7 +256,7 @@ def reviewed_routing(manifest):
     return policy, unit, sysctl
 
 
-def reviewed_vpn_programs(manifest):
+def reviewed_vpn_programs(manifest: BundleManifest) -> tuple[Path, ...]:
     programs = tuple(path for path in hub_only.VPN_PROGRAMS if os.path.lexists(path))
     for path in programs:
         actual = installed.public_path(str(path), limit=8192)
@@ -250,14 +266,14 @@ def reviewed_vpn_programs(manifest):
     return programs
 
 
-def reviewed_containers(roots):
+def reviewed_containers(roots: Sequence[Path]) -> list[str]:
     identifiers = execute(*DOCKER, 'ps', '-aq').decode().splitlines()
     if not identifiers:
         return []
     objects = json.loads(execute(*DOCKER, 'inspect', *identifiers))
     collector = monitoring._collector_details(monitoring._token_hash())
     collector_id = collector['Id'] if collector else None
-    result = []
+    result: list[str] = []
     for item in objects:
         labels = item['Config']['Labels'] or {}
         if item['Id'] == collector_id:
@@ -279,7 +295,7 @@ def reviewed_containers(roots):
     return sorted(result)
 
 
-def reviewed_network(containers):
+def reviewed_network(containers: Sequence[str]) -> str | None:
     ids = execute(*DOCKER, 'network', 'ls', '-q', '--filter',
                   'label=com.docker.compose.project=sovagrid').decode().splitlines()
     if not ids:
@@ -290,10 +306,11 @@ def reviewed_network(containers):
          network['Labels'].get('com.docker.compose.network') == 'private' and
          set(network['Containers'] or {}) <= set(containers),
          'Другой контейнер использует сеть SovaGrid')
-    return network['Id']
+    return cast(str, network['Id'])
 
 
-def runtime_roots(layout=None, *, keep_routing=False, vpn_programs=()):
+def runtime_roots(layout: hub_only.HubOnly | None = None, *, keep_routing: bool = False,
+                  vpn_programs: Sequence[Path] = ()) -> list[Path]:
     paths = [Path(name) for name in RUNTIME]
     regular = set(vpn_programs)
     paths.extend(vpn_programs)
@@ -334,7 +351,7 @@ def runtime_roots(layout=None, *, keep_routing=False, vpn_programs=()):
     return roots
 
 
-def root_identities(roots):
+def root_identities(roots: Sequence[Path]) -> list[tuple[Path, int, int]]:
     identities = []
     for path in roots:
         data = path.lstat()
@@ -342,12 +359,14 @@ def root_identities(roots):
     return identities
 
 
-def stop_local(units, containers, network, ledger, agents):
+def stop_local(units: Sequence[Path], containers: Sequence[str], network: str | None,
+               ledger: enrollment.Enrollment, agents: Sequence[Agent]) -> None:
     # Stop the specific authorizations only after all remote removals are proven.
     state = ledger.hub_state()
     if state:
         for agent in agents:
-            ledger.hub_revoke({**agent.payload(), 'expected': ledger.cas('hub')})
+            ledger.hub_revoke({'enrollment_id': agent.enrollment_id, 'server_id': agent.server_id,
+                               'ssh_key_fingerprint': agent.ssh_key_fingerprint, 'expected': ledger.cas('hub')})
     for unit in ('.timer', '.socket', '.service'):
         names = [path.name for path in units if path.name.endswith(unit) and '@.' not in path.name]
         if names:
@@ -368,7 +387,7 @@ def stop_local(units, containers, network, ledger, agents):
         execute(*DOCKER, 'network', 'rm', network)
     if state is not None:
         with ledger.locked('hub'):
-            state = ledger.hub_state()
+            state = cast('EnrollmentState', ledger.hub_state())
             need(all(item['revoked'] for item in state['enrollments'].values()) and not state['accounts'],
                  'Не все SSH-разрешения отозваны')
             ledger.check_owned_files(state)
@@ -382,12 +401,13 @@ def stop_local(units, containers, network, ledger, agents):
                 keys.rmdir()
 
 
-def remove_local(units, roots, retained=(), *, external=None):
+def remove_local(units: Sequence[Path], roots: Sequence[Path], retained: Sequence[Path] = (),
+                 *, external: object = None) -> None:
     state = recovery.prepare(units, roots, retained, BACKUPS, external)
     recovery.complete(state, execute)
 
 
-def resume_local(plan):
+def resume_local(plan: bool) -> int:
     state = recovery.read_state()
     print('Hub уже остановлен. Осталось завершить удаление его локальных файлов.')
     print('Пути: ' + ', '.join(record['path'] for record in state['roots']))
@@ -404,7 +424,7 @@ def resume_local(plan):
     return 0
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', action='store_true', help='только проверить и показать список')
     parser.add_argument('--route', action='append', default=[], metavar='SERVER_ID=SSH_PROFILE',
@@ -444,14 +464,14 @@ def main(argv=None):
         return 1
 
 
-def uninstall(plan, routes, *, manifest_digest=None):
+def uninstall(plan: bool, routes: dict[str, str], *, manifest_digest: str | None = None) -> int:
     ledger = enrollment.Enrollment(executable=str(SOURCE / enrollment.SELF_NAME))
     manifest = json.loads((SOURCE / 'sovagrid-bundle.json').read_bytes())
     layout = hub_only.inspect(manifest, manifest_digest) if manifest_digest is not None else None
     routing = reviewed_routing(manifest)
 
-    def planned_roots():
-        programs = ()
+    def planned_roots() -> list[Path]:
+        programs: tuple[Path, ...] = ()
         if layout is None and os.path.lexists(VPN_CONTROL_MARKER):
             installed.public_path(VPN_CONTROL_MARKER, private=True)
             programs = reviewed_vpn_programs(manifest)
@@ -463,6 +483,7 @@ def uninstall(plan, routes, *, manifest_digest=None):
     units = reviewed_units(manifest, layout)
     containers = reviewed_containers([*roots, *retained])
     network = reviewed_network(containers)
+    local_id: str | None
     if layout is None:
         local_config = installed.public_path('/etc/sovagrid/agent.json', limit=65536)
         local_id = enrollment.canonical_uuid(json.loads(local_config)['server_id'])
@@ -471,8 +492,9 @@ def uninstall(plan, routes, *, manifest_digest=None):
     if WEB_JOBS.exists():
         _options, journal, journal_error = _vendor()
         try:
+            records = cast('list[EnrollmentRecord]', journal(WEB_JOBS).list())
             need(not any(record['phase'] != 'active' or record['cleanup_required']
-                         for record in journal(WEB_JOBS).list()),
+                         for record in records),
                  'Есть незавершённая установка Agent. Завершите или отмените её в панели.')
         except journal_error:
             raise UninstallError('Журнал установок Agent недоступен') from None
@@ -510,9 +532,9 @@ def uninstall(plan, routes, *, manifest_digest=None):
             return 0
     # Keep writes out of the Hub between revalidating the roster and stopping
     # the backend. Existing database files remain in place if any target fails.
-    def check_local(database):
+    def check_local(database: sqlite3.Connection) -> None:
         if layout is not None:
-            layout_matches = hub_only.inspect(manifest, manifest_digest) == layout
+            layout_matches = hub_only.inspect(manifest, cast(str, manifest_digest)) == layout
         else:
             layout_matches = local_config == installed.public_path('/etc/sovagrid/agent.json', limit=65536)
         need(layout_matches and reviewed_routing(manifest) == routing and

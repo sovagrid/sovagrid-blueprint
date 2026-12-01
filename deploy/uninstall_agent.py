@@ -19,6 +19,14 @@ import sys
 import tempfile
 import types
 import uuid
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
+
+if TYPE_CHECKING:
+    from deploy.agent_features import FeatureError, FeatureManager
+    from deploy.remote_agent import Enrollment
+    from deploy.remote_agent_types import BundleManifest, DataDirectory, FeatureState, ShellAccount
+    from deploy.uninstall_types import AgentReference, RemovalReply, RemovalRequest, RemovalState
 
 
 JOURNAL = "/var/lib/sovagrid-agent-enrollment"
@@ -61,7 +69,7 @@ def require(value: object, code: str = 'INVALID_REQUEST') -> None:
         raise Refused(code)
 
 
-def unique_object(pairs):
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         require(key not in result)
@@ -69,24 +77,25 @@ def unique_object(pairs):
     return result
 
 
-def read_json(raw):
+def read_json(raw: str | bytes | bytearray) -> dict[str, Any]:
     value = json.loads(raw, object_pairs_hook=unique_object)
     require(isinstance(value, dict))
-    return value
+    return cast(dict[str, Any], value)
 
 
-def encode(value):
+def encode(value: object) -> bytes:
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
-def digest(raw):
+def digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def validate_request(action, value):
+def validate_request(action: str, value: object) -> None:
     require(action in ("preview", "apply"))
     fields = REQUEST_FIELDS | ({"expected_revision"} if action == "apply" else set())
     require(isinstance(value, dict) and set(value) == fields)
+    value = cast(dict[str, Any], value)
     for key in ("enrollment_id", "server_id"):
         require(isinstance(value[key], str) and str(uuid.UUID(value[key])) == value[key])
     require(isinstance(value["ssh_key_fingerprint"], str) and FINGERPRINT.fullmatch(value["ssh_key_fingerprint"]))
@@ -94,7 +103,7 @@ def validate_request(action, value):
         require(isinstance(value["expected_revision"], str) and SHA.fullmatch(value["expected_revision"]))
 
 
-def ssh_program():
+def ssh_program() -> bytes:
     """Carry the trusted sibling module over the existing single stdin stream."""
     uninstall = Path(__file__)
     features = uninstall.with_name("agent_features.py").read_bytes()
@@ -105,49 +114,51 @@ def ssh_program():
 class FeatureRemoval:
     """Clean up the separately owned pieces of an enrolled Agent's opt-ins."""
 
-    def __init__(self, removal, enrollment, state, feature_bytes):
+    def __init__(self, removal: AgentRemoval, enrollment: Enrollment, state: RemovalState, feature_bytes: bytes) -> None:
         self.removal = removal
         self.enrollment = enrollment
         self.core = state
         self.raw = feature_bytes
-        self.state = read_json(feature_bytes)
+        self.state = cast("FeatureState", read_json(feature_bytes))
         require(type(self.state.get("protocol")) is int and self.state["protocol"] in (1, 2)
                 and self.state.get("kind") == "target-features" and self.state.get("phase") == "ready"
                 and self.state.get("pending_features") is None and self.state.get("pending_writes") == {}
                 and self.state.get("identity") == {**state["identity"], "agent_token_sha256": state["agent_token_sha256"]},
                 "FEATURES_NOT_READY")
-        self.directories = self.state.get("data_directories")
-        self.files = self.state.get("owned_files")
-        require(isinstance(self.directories, dict) and set(self.directories) <= set(FEATURE_DATA)
-                and isinstance(self.files, dict) and set(self.files) <= {self.unit_path(unit) for unit in FEATURE_UNITS}
-                and all(isinstance(item, str) and SHA.fullmatch(item) for item in self.files.values()), "STATE_CONFLICT")
+        directories = self.state.get("data_directories")
+        files = self.state.get("owned_files")
+        require(isinstance(directories, dict) and set(directories) <= set(FEATURE_DATA)
+                and isinstance(files, dict) and set(files) <= {self.unit_path(unit) for unit in FEATURE_UNITS}
+                and all(isinstance(item, str) and SHA.fullmatch(item) for item in files.values()), "STATE_CONFLICT")
+        self.directories = cast("dict[str, DataDirectory]", directories)
+        self.files = cast(dict[str, str], files)
         self.retained = JOURNAL + "/retained-" + state["identity"]["enrollment_id"]
         source = globals().get("_FEATURES_SOURCE")
         if source is None:
             source = Path(__file__).with_name("agent_features.py").read_bytes()
-        namespace = {"__name__": "sovagrid_removal_feature_helper"}
+        namespace: dict[str, object] = {"__name__": "sovagrid_removal_feature_helper"}
         exec(compile(source, "<agent-features>", "exec"), namespace)
-        self.publish_directory = namespace["publish_directory"]
-        self.feature_error = namespace["FeatureError"]
-        self.shell_name = namespace["SHELL_NAME"]
+        self.publish_directory = cast(Callable[[Path, Path], None], namespace["publish_directory"])
+        self.feature_error = cast("type[FeatureError]", namespace["FeatureError"])
+        self.shell_name = cast(str, namespace["SHELL_NAME"])
         manifest = read_json(removal.read(MANIFEST, mode=0o644, limit=512 * 1024))
-        self.manager = namespace["FeatureManager"](enrollment, state["source_manifest_sha256"], manifest, INSTALLER)
+        self.manager = cast("type[FeatureManager]", namespace["FeatureManager"])(enrollment, state["source_manifest_sha256"], cast("BundleManifest", manifest), INSTALLER)
         self.manager.core = state
         self.manager.state = self.state
         self.manager.terminal_only = self.state["protocol"] == 2
 
     @staticmethod
-    def unit_path(unit):
+    def unit_path(unit: str) -> str:
         return "/etc/systemd/system/" + unit
 
     @contextlib.contextmanager
-    def checked(self):
+    def checked(self) -> Iterator[None]:
         try:
             yield
         except self.feature_error as error:
             raise Refused(error.code) from None
 
-    def preview(self):
+    def preview(self) -> None:
         with self.checked():
             self.manager.load()
             require(self.manager.state == self.state and self.manager.core == self.core, "STATE_CONFLICT")
@@ -157,12 +168,12 @@ class FeatureRemoval:
                     "OWNERSHIP_CONFLICT")
             require(all(record["ready"] for record in self.directories.values()), "FEATURES_NOT_READY")
 
-    def active(self, unit):
+    def active(self, unit: str) -> bool:
         code, _ = self.enrollment.commands.run(["/usr/bin/systemctl", "is-active", "--quiet", unit], check=False)
         require(code in (0, 3, 4), "SERVICE_FAILED")
         return code == 0
 
-    def verify_units(self, *, complete):
+    def verify_units(self, *, complete: bool) -> list[str]:
         present = []
         for unit in FEATURE_UNITS:
             path = self.unit_path(unit)
@@ -179,13 +190,13 @@ class FeatureRemoval:
             present.append(unit)
         return present
 
-    def stop(self):
+    def stop(self) -> None:
         with self.checked():
             self.manager.account_snapshot()
             for unit in self.verify_units(complete=True):
                 self.enrollment.commands.run(["/usr/bin/systemctl", "disable", "--now", unit])
 
-    def data_locations(self):
+    def data_locations(self) -> list[tuple[Path, Path]]:
         """Validate both sides before moving anything, including lost rename replies."""
         parent = self.removal.inspect(self.retained, directory=True, mode=0o700, missing=True)
         allowed = {FEATURE_DATA[name] for name in self.directories}
@@ -213,7 +224,7 @@ class FeatureRemoval:
                 moves.append((source, destination))
         return moves
 
-    def preserve_data(self, moves):
+    def preserve_data(self, moves: Sequence[tuple[Path, Path]]) -> None:
         if not moves:
             return
         parent = self.removal.path(self.retained)
@@ -229,20 +240,20 @@ class FeatureRemoval:
                     os.close(fd)
         require(not self.data_locations(), "CLEANUP_REQUIRED")
 
-    def remove_shell(self, snapshot):
+    def remove_shell(self, snapshot: Mapping[str, object] | None) -> None:
         if snapshot is None:
             return
-        require(not self.enrollment.process_snapshot(self.state["shell_account"]["uid"]), "CLEANUP_REQUIRED")
+        require(not self.enrollment.process_snapshot(cast("ShellAccount", self.state["shell_account"])["uid"]), "CLEANUP_REQUIRED")
         if snapshot["user"] is not None:
             self.enrollment.commands.run(["/usr/sbin/userdel", self.shell_name], capture=False)
-        current = self.manager.account_snapshot(allow_removed=True)
+        current = cast(Mapping[str, object], self.manager.account_snapshot(allow_removed=True))
         require(current["user"] is None, "CLEANUP_REQUIRED")
         if current["group"] is not None:
             self.enrollment.commands.run(["/usr/sbin/groupdel", self.shell_name], capture=False)
-        current = self.manager.account_snapshot(allow_removed=True)
+        current = cast(Mapping[str, object], self.manager.account_snapshot(allow_removed=True))
         require(current["user"] is None and current["group"] is None, "CLEANUP_REQUIRED")
 
-    def remove(self):
+    def remove(self) -> None:
         with self.checked():
             units = self.verify_units(complete=False)
             require(not any(self.active(unit) for unit in FEATURE_UNITS), "CLEANUP_REQUIRED")
@@ -257,14 +268,23 @@ class FeatureRemoval:
 
 
 class AgentRemoval:
-    def __init__(self, root=Path("/"), *, owner=0):
+    def __init__(self, root: Path = Path("/"), *, owner: int = 0) -> None:
         self.root = root
         self.owner = owner
 
-    def path(self, absolute):
+    def path(self, absolute: str) -> Path:
         return self.root / absolute.lstrip("/")
 
-    def inspect(self, absolute, *, directory=False, mode=None, missing=False):
+    @overload
+    def inspect(self, absolute: str, *, directory: bool = False, mode: int | None = None,
+                missing: Literal[False] = False) -> os.stat_result: ...
+
+    @overload
+    def inspect(self, absolute: str, *, directory: bool = False, mode: int | None = None,
+                missing: bool) -> os.stat_result | None: ...
+
+    def inspect(self, absolute: str, *, directory: bool = False, mode: int | None = None,
+                missing: bool = False) -> os.stat_result | None:
         relative = Path(absolute)
         require(relative.is_absolute() and ".." not in relative.parts, "OWNERSHIP_CONFLICT")
         path = self.root
@@ -282,7 +302,13 @@ class AgentRemoval:
         require(mode is None or stat.S_IMODE(info.st_mode) == mode, "OWNERSHIP_CONFLICT")
         return info
 
-    def read(self, path, *, mode, limit, missing=False):
+    @overload
+    def read(self, path: str, *, mode: int, limit: int, missing: Literal[False] = False) -> bytes: ...
+
+    @overload
+    def read(self, path: str, *, mode: int, limit: int, missing: bool) -> bytes | None: ...
+
+    def read(self, path: str, *, mode: int, limit: int, missing: bool = False) -> bytes | None:
         info = self.inspect(path, mode=mode, missing=missing)
         if info is None:
             return None
@@ -296,7 +322,7 @@ class AgentRemoval:
             return raw
 
     @contextlib.contextmanager
-    def lock(self, action):
+    def lock(self, action: str) -> Iterator[None]:
         self.inspect(JOURNAL, directory=True, mode=0o700)
         path = JOURNAL + "/lock"
         expected = self.inspect(path, mode=0o600)
@@ -313,7 +339,7 @@ class AgentRemoval:
         finally:
             os.close(fd)
 
-    def load_helper(self, state):
+    def load_helper(self, state: RemovalState) -> types.ModuleType:
         manifest_raw = self.read(MANIFEST, mode=0o644, limit=512 * 1024)
         require(digest(manifest_raw) == state.get("source_manifest_sha256"), "SOURCE_CHANGED")
         manifest = read_json(manifest_raw)
@@ -325,12 +351,12 @@ class AgentRemoval:
         exec(compile(helper_raw, helper.__file__, "exec"), helper.__dict__)
         return helper
 
-    def assert_supported(self):
+    def assert_supported(self) -> None:
         for path in UNSUPPORTED:
             item = self.path(path)
             require(not item.exists() and not item.is_symlink(), "UNSUPPORTED_INSTALLATION")
 
-    def known_resources(self, enrollment, state, *, complete, feature_directories=()):
+    def known_resources(self, enrollment: Enrollment, state: RemovalState, *, complete: bool, feature_directories: Collection[str] = ()) -> None:
         source_files = state["source_files"]
         allowed_files = set(source_files) | CORE_FILES
         allowed_dirs = set(CORE_DIRECTORIES)
@@ -355,19 +381,20 @@ class AgentRemoval:
                 require(children <= files | directories | set(feature_directories), "UNOWNED_DATA")
         for name, account in state["accounts"].items():
             for key in ("uid", "gid"):
-                require(type(account.get(key)) is int and account[key] > 0, "OWNERSHIP_CONFLICT")
+                identifier = account.get(key)
+                require(type(identifier) is int and identifier > 0, "OWNERSHIP_CONFLICT")
             entry = enrollment.reconcile_account("target", state, name)
             require(entry is not None or not complete, "OWNERSHIP_CONFLICT")
 
-    def expected_revision(self, enrollment, state):
+    def expected_revision(self, enrollment: Enrollment, state: RemovalState) -> tuple[str, str | None]:
         request_id = state["identity"]["request_id"]
         require(enrollment.target_state(request_id, required=True) == state, "STATE_CONFLICT")
         enrollment.verify_installed_files(state)
         enrollment.verify_credentials(state)
         raw = self.read(FEATURES, mode=0o600, limit=MAX_FEATURES, missing=True)
-        reviewed = {"kind": "sovagrid-agent-removal-v1", "identity": state["identity"],
+        reviewed: dict[str, object] = {"kind": "sovagrid-agent-removal-v1", "identity": state["identity"],
                     "pin": state["ssh_key_fingerprint"], "cas": enrollment.cas("target")}
-        feature_directories = ()
+        feature_directories: Collection[str] = ()
         if raw is not None:
             features = FeatureRemoval(self, enrollment, state, raw)
             features.preview()
@@ -378,14 +405,14 @@ class AgentRemoval:
         self.known_resources(enrollment, state, complete=True, feature_directories=feature_directories)
         for unit in UNITS:
             enrollment.check_loaded_unit(unit, state)
-        return digest(encode(reviewed)), reviewed.get("features")
+        return digest(encode(reviewed)), cast(str | None, reviewed.get("features"))
 
-    def require_no_feature_data(self):
+    def require_no_feature_data(self) -> None:
         # Without the feature ownership ledger, no runtime piece can be adopted.
         paths = (*FEATURE_DATA, *(FeatureRemoval.unit_path(unit) for unit in FEATURE_UNITS))
         require(not any(os.path.lexists(self.path(path)) for path in paths), "UNOWNED_DATA")
 
-    def remove_runtime(self, enrollment, state):
+    def remove_runtime(self, enrollment: Enrollment, state: RemovalState) -> None:
         operation = state["uninstallation"]
         feature_pin = operation.get("features")
         raw = self.read(FEATURES, mode=0o600, limit=MAX_FEATURES, missing=True)
@@ -411,7 +438,7 @@ class AgentRemoval:
             require(not any(enrollment.services().values()), "CLEANUP_REQUIRED")
             if operation["step"] == "features":
                 require(features is not None, "STATE_CONFLICT")
-                features.remove()
+                cast(FeatureRemoval, features).remove()
                 operation["step"] = "runtime"
                 enrollment.save_state("target", state)
         require(not any(enrollment.services().values()), "CLEANUP_REQUIRED")
@@ -434,7 +461,7 @@ class AgentRemoval:
         operation["step"] = "installer"
         enrollment.save_state("target", state)
 
-    def finish(self, state):
+    def finish(self, state: RemovalState) -> None:
         require(set(state["owned_files"]) == {HELPER, MANIFEST}
                 and set(state["owned_directories"]) == {INSTALLER} and not state["accounts"]
                 and not state["pending_writes"], "STATE_CONFLICT")
@@ -456,9 +483,11 @@ class AgentRemoval:
         with contextlib.suppress(FileNotFoundError):
             self.path(INSTALLER).rmdir()
         state["uninstallation"]["step"] = "removed"
-        state.update(removed=True, source_files={}, owned_files={}, file_metadata={}, owned_directories={},
-                     pending_writes={}, accounts={}, agent_token_sha256=None, ssh_public_key=None,
-                     ssh_key_fingerprint=None, phase="prepared", local_port=None, transport=None)
+        state.update({"removed": True, "source_files": {}, "owned_files": {}, "file_metadata": {},
+                      "owned_directories": {}, "pending_writes": {}, "accounts": {},
+                      "agent_token_sha256": None, "ssh_public_key": None,
+                      "ssh_key_fingerprint": None, "phase": "prepared", "local_port": None,
+                      "transport": None})
         journal = self.path(JOURNAL)
         fd, temporary = tempfile.mkstemp(prefix=".removal-", dir=journal)
         try:
@@ -476,13 +505,14 @@ class AgentRemoval:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary)
 
-    def run(self, action, request):
+    def run(self, action: str, request: object) -> RemovalReply:
         validate_request(action, request)
+        request = cast("RemovalRequest", request)
         with self.lock(action):
-            state = read_json(self.read(STATE, mode=0o600, limit=MAX_STATE))
+            state = cast("RemovalState", read_json(self.read(STATE, mode=0o600, limit=MAX_STATE)))
             require(state.get("kind") == "target" and type(state.get("protocol")) is int
                     and state["protocol"] == 1, "STATE_CONFLICT")
-            identity = {key: request[key] for key in ("enrollment_id", "server_id")}
+            identity: AgentReference = {"enrollment_id": request["enrollment_id"], "server_id": request["server_id"]}
             require(all(state["identity"].get(key) == value for key, value in identity.items()), "WRONG_AGENT")
             operation = state.get("uninstallation")
             if operation is not None:
@@ -526,8 +556,9 @@ class AgentRemoval:
             return {**identity, "state": "removed", "revision": revision}
 
 
-def main():
+def main() -> int:
     os.umask(0o077)
+    result: RemovalReply | dict[str, str]
     try:
         require(os.geteuid() == 0, "ROOT_REQUIRED")
         require(2 <= len(sys.argv) <= 3)

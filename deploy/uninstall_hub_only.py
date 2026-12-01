@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from dataclasses import dataclass
+import grp
 import hashlib
 import json
 import os
@@ -14,15 +16,21 @@ from pathlib import Path
 import re
 
 if TYPE_CHECKING:
-    from deploy import hub_only_update as updates
+    from deploy.remote_agent_types import BundleManifest
+
+if TYPE_CHECKING:
+    from deploy import hub_only_update as _updates
+    updates = _updates
 else:
     import hub_only_update as updates
 if TYPE_CHECKING:
-    from deploy import promote_agent_only as promotion
+    from deploy import promote_agent_only as _promotion
+    promotion = _promotion
 else:
     import promote_agent_only as promotion
 if TYPE_CHECKING:
-    from deploy import remote_update_worker as installed
+    from deploy import remote_update_worker as _installed
+    installed = _installed
 else:
     import remote_update_worker as installed
 
@@ -56,9 +64,9 @@ class HubOnly:
     extra_paths: tuple[Path, ...]
     regular_paths: frozenset[Path]
     retained_paths: tuple[Path, ...]
-    external: dict | None
+    external: object
 
-    def recheck_external(self):
+    def recheck_external(self) -> None:
         if self.external is not None:
             promotion.need(self.external == promotion.capture_external(check_runtime=False),
                            'External Agent or SSH tunnel changed during removal')
@@ -68,7 +76,7 @@ def is_hub_only() -> bool:
     return any(os.path.lexists(name) for name in installed.HUB_ONLY_FOOTPRINTS)
 
 
-def _check_hub_only_units(manifest):
+def _check_hub_only_units(manifest: BundleManifest) -> None:
     # The pair is written only by run.sh --hub-only, including a Hub installed
     # directly without an attached local Agent or a promotion journal.
     for name in ('sovagrid-hub-only-update.service', 'sovagrid-hub-only-update.timer'):
@@ -78,7 +86,7 @@ def _check_hub_only_units(manifest):
                        'Hub-only unit differs from the installed manifest')
 
 
-def _shared_configuration():
+def _shared_configuration() -> list[Path]:
     files = []
     for name in SHARED_FILES:
         path = SHARED_CONFIG / name
@@ -99,7 +107,7 @@ def _shared_configuration():
     return files
 
 
-def _web_directory(path, inspect_overlay):
+def _web_directory(path: Path, inspect_overlay: Callable[[], object]) -> None:
     inspect_overlay()
     promotion.need({item.name for item in path.iterdir()} <= {'.managed', 'state.json', 'generations'},
                    'Web configuration directory contains unknown files')
@@ -112,7 +120,7 @@ def _web_directory(path, inspect_overlay):
             installed.public_path(str(item), directory=True, private=True)
 
 
-def _local_features():
+def _local_features() -> list[Path]:
     directories = []
     if os.path.lexists(LOCAL_SERVICE):
         installed.public_path(str(LOCAL_SERVICE), directory=True, private=True)
@@ -131,7 +139,7 @@ def _local_features():
     if os.path.lexists(inventory.DIRECTORY) or os.path.lexists(inventory.STATE):
         try:
             enabled = inventory._record(inventory.STATE)
-            gid = promotion.grp.getgrnam(promotion.LOCAL_USER).gr_gid
+            gid = grp.getgrnam(promotion.LOCAL_USER).gr_gid
             # Verify ownership and files without requiring a running or fresh
             # collector, as an uninstall may follow a failure.
             inventory._physical(enabled, gid)
@@ -142,7 +150,7 @@ def _local_features():
     return directories
 
 
-def inspect(manifest, manifest_digest) -> HubOnly:
+def inspect(manifest: BundleManifest, manifest_digest: str) -> HubOnly:
     promotion.need(not any(os.path.lexists(marker) for marker in (
         promotion.AGENT_MARKER, RECOVERY_LINK, *DEPENDENT_PENDING)),
         'Shared Agent ownership or an unfinished maintenance operation must be resolved')
@@ -158,8 +166,8 @@ def inspect(manifest, manifest_digest) -> HubOnly:
         if os.path.lexists(path):
             _web_directory(path, validator)
             extra.append(path)
-    retained = []
-    external = None
+    retained: list[Path] = []
+    external: object = None
     if os.path.lexists(promotion.STATE_DIR):
         installed.public_path(str(promotion.STATE_DIR), directory=True, private=True)
         promotion.need({item.name for item in promotion.STATE_DIR.iterdir()} <= PROMOTION_FILES,

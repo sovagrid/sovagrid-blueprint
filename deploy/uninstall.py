@@ -39,11 +39,11 @@ _RUNTIME_PATHS = (
 )
 
 
-def runtime_remnants():
+def runtime_remnants() -> list[str]:
     paths = [path for path in _RUNTIME_PATHS if os.path.lexists(path)]
     if os.path.lexists(hub.VPN_CODE) and not os.path.lexists(hub.ROUTING_POLICY):
         paths.append(str(hub.VPN_CODE))
-    units = set()
+    units: set[str] = set()
     for action in ('list-unit-files', 'list-units'):
         arguments = ('--all', '--plain') if action == 'list-units' else ()
         rows = hub.execute('systemctl', action, *arguments, '--no-legend', '--no-pager',
@@ -66,13 +66,13 @@ def runtime_remnants():
     return paths
 
 
-def ensure_no_runtime():
+def ensure_no_runtime() -> None:
     remnants = runtime_remnants()
     if remnants:
         raise Refused('Найдены следы установки без журнала управляемого Hub. Проверьте: ' + ', '.join(remnants))
 
 
-def cleanup_old_programs(*, plan):
+def cleanup_old_programs(*, plan: bool) -> int:
     source = Path(__file__).resolve().parents[2]
     try:
         hub.installed.source_manifest(source)
@@ -80,7 +80,7 @@ def cleanup_old_programs(*, plan):
     except (OSError, ValueError, hub.installed.UpdateFailure) as error:
         raise Refused('Остались программы управления VPN. Повторите проверку через проверенный run.sh.') from error
     with hub.installed.installation_lock():
-        def recheck_layout():
+        def recheck_layout() -> None:
             ensure_no_runtime()
             if any(os.path.lexists(path) for path in (*_HUB_PATHS, STATE, hub.VPN_CODE)):
                 raise Refused('Остались файлы Hub, Agent или маршрутизации VPN. Проверьте состав установки.')
@@ -111,7 +111,7 @@ def cleanup_old_programs(*, plan):
     return 0
 
 
-def agent_only(argv):
+def agent_only(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description='Удалить управляемый Agent с этого сервера')
     parser.add_argument('--plan', action='store_true', help='проверить Agent и показать план удаления')
     if argv == ['--help']:
@@ -144,7 +144,7 @@ def agent_only(argv):
     return 0
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
     try:
         if os.geteuid() != 0:
             raise Refused('Запустите удаление через sudo')

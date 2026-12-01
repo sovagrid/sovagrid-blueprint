@@ -1346,7 +1346,7 @@ def remove_item(item: Path) -> None:
     elif item.is_dir():
         shutil.rmtree(item)
 
-def state_write(folder: Path, state: UpdateState) -> None:
+def state_write(folder: Path, state: Mapping[str, object]) -> None:
     temporary = folder / '.state.new'
     with temporary.open('w') as stream:
         json.dump(state, stream, sort_keys=True)
