@@ -17,9 +17,10 @@ import re
 import stat
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import CoreAPI, RestoreAPI
     from deploy.portable_restore_types import Proof, Resource, ResourceEntry, Step
 
 
@@ -33,7 +34,7 @@ PARENTS = frozenset(("/usr/local/libexec",
 
 
 class Shadows:
-    def __init__(self, restore: Any, core: Any, identity: str, resources: list[Resource], *,
+    def __init__(self, restore: RestoreAPI, core: CoreAPI, identity: str, resources: list[Resource], *,
                  uid: int = 0, gid: int = 0) -> None:
         self.restore, self.core, self.identity = restore, core, core._id(identity)
         self.uid, self.gid = uid, gid
@@ -69,10 +70,10 @@ class Shadows:
                 self.core.ID.fullmatch(proof["nonce"]) is None or
                 proof["sha256"] != resource["sha256"]):
             raise self.core.Refused("INVALID_RESTORE_PROOF")
-        return cast(bytes, self.core._canonical({"protocol": "sovagrid-restore-shadow-owner-v1",
+        return self.core._canonical({"protocol": "sovagrid-restore-shadow-owner-v1",
                                      "id": self.identity, "nonce": proof["nonce"],
                                      "target": resource["target"],
-                                     "sha256": resource["sha256"]}) + b"\n")
+                                     "sha256": resource["sha256"]}) + b"\n"
 
     def _parent(self, descriptor: int, proof: Proof) -> None:
         info = os.fstat(descriptor)

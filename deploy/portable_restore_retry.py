@@ -8,9 +8,10 @@ import json
 import os
 import re
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import CoreAPI, RestoreAPI
     from deploy.portable_restore_apply import Journal
     from deploy.portable_restore_types import HistoryProof, RetryRecord, RetryReply, RetryStatus
 
@@ -19,7 +20,7 @@ PROTOCOL = "sovagrid-portable-restore-retry-v1"
 MAX_FILE = 8 * 1024**2
 
 
-def _read(core: Any, fd: int, name: str, uid: int, gid: int, maximum: int = MAX_FILE) -> tuple[bytes, HistoryProof] | None:
+def _read(core: CoreAPI, fd: int, name: str, uid: int, gid: int, maximum: int = MAX_FILE) -> tuple[bytes, HistoryProof] | None:
     try:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
     except FileNotFoundError:
@@ -27,13 +28,13 @@ def _read(core: Any, fd: int, name: str, uid: int, gid: int, maximum: int = MAX_
     try:
         raw, _fingerprint = core._read_private_fd(descriptor, maximum=maximum, uid=uid, gid=gid)
         info = os.fstat(descriptor)
-        return cast(bytes, raw), {"device": info.st_dev, "inode": info.st_ino,
+        return raw, {"device": info.st_dev, "inode": info.st_ino,
                      "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
     finally:
         os.close(descriptor)
 
 
-def _save(core: Any, fd: int, name: str, value: RetryRecord, uid: int, gid: int, *, initial: bool) -> None:
+def _save(core: CoreAPI, fd: int, name: str, value: RetryRecord, uid: int, gid: int, *, initial: bool) -> None:
     temporary = name + "." + uuid.uuid4().hex + ".tmp"
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
     try:
@@ -56,7 +57,7 @@ def _save(core: Any, fd: int, name: str, value: RetryRecord, uid: int, gid: int,
             pass
 
 
-def _validate(core: Any, value: object, identity: str, expected: object) -> None:
+def _validate(core: CoreAPI, value: object, identity: str, expected: object) -> None:
     if (not isinstance(value, dict) or set(value) != {"protocol", "id", "terminal_sha256", "nonce", "phase", "files"} or
             value["protocol"] != PROTOCOL or value["id"] != identity or value["terminal_sha256"] != expected or
             not isinstance(expected, str) or core.SHA.fullmatch(expected) is None or
@@ -84,7 +85,7 @@ def _validate(core: Any, value: object, identity: str, expected: object) -> None
         raise core.Refused("INVALID_RESTORE_RETRY")
 
 
-def inspect(restore: Any, core: Any, identity: str) -> RetryStatus | None:
+def inspect(restore: RestoreAPI, core: CoreAPI, identity: str) -> RetryStatus | None:
     """Read a partial retry even after its live journal has been archived."""
     restore._require_root()
     identity = core._id(identity)
@@ -105,7 +106,7 @@ def inspect(restore: Any, core: Any, identity: str) -> RetryStatus | None:
         os.close(fd)
 
 
-def retry(restore: Any, core: Any, identity: str, expected: str) -> RetryReply:
+def retry(restore: RestoreAPI, core: CoreAPI, identity: str, expected: str) -> RetryReply:
     restore._require_root()
     identity = core._id(identity)
     if not isinstance(expected, str) or core.SHA.fullmatch(expected) is None:

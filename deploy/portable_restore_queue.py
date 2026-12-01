@@ -24,9 +24,10 @@ import subprocess
 import sys
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Mapping, cast
+from typing import TYPE_CHECKING, Mapping, cast
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import CoreAPI, RestoreAPI, SecurityAPI
     from deploy.portable_restore_apply import Inputs
     from deploy.portable_restore_types import FileProof, Proof, QueueOutcome, QueueReceipt, ResourcePlan, Step
 
@@ -123,7 +124,7 @@ except BaseException:
 
 
 class Queue:
-    def __init__(self, restore: Any, core: Any, plan: ResourcePlan, inputs: Inputs | None = None) -> None:
+    def __init__(self, restore: RestoreAPI, core: CoreAPI, plan: ResourcePlan, inputs: Inputs | None = None) -> None:
         self.restore, self.core, self.inputs = restore, core, inputs
         self.identity: str = core._id(plan["id"])
         self.uid, self.gid = restore.backup.ROOT_UID, restore.backup.ROOT_GID
@@ -215,14 +216,14 @@ class Queue:
                 raise self.core.Refused("RESTORE_PARENT_CHANGED")
 
     def _marker(self, proof: Proof) -> bytes:
-        return cast(bytes, self.core._canonical({"protocol": "sovagrid-restore-queue-owner-v1",
-                                     "id": self.identity, "intent": proof}) + b"\n")
+        return self.core._canonical({"protocol": "sovagrid-restore-queue-owner-v1",
+                                     "id": self.identity, "intent": proof}) + b"\n"
 
     def _private_read(self, parent: int, name: str) -> bytes:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         try:
             raw, _fp = self.core._read_private_fd(descriptor, maximum=16384, uid=self.uid, gid=self.gid)
-            return cast(bytes, raw)
+            return raw
         finally:
             os.close(descriptor)
 
@@ -330,7 +331,7 @@ class Queue:
             os.close(source)
         os.fsync(target_parent)
 
-    def _quarantine(self, derived: int, at: int, security: Any) -> tuple[QueueOutcome, frozenset[str]]:
+    def _quarantine(self, derived: int, at: int, security: SecurityAPI) -> tuple[QueueOutcome, frozenset[str]]:
         try:
             result = subprocess.run([sys.executable, "-I", "-S", "-c", security.SQL_PROBE + _HELPER,
                 str(derived), str(HUB_UID), str(HUB_GID), str(at), str(MAX_DATABASE)],
@@ -356,7 +357,7 @@ class Queue:
             self._parents(hub, parent, proof)
             if self._files(hub) != proof["original"]:
                 raise self.core.Refused("RESTORE_QUEUE_CHANGED")
-            security = self.restore._sibling("managed_security_state.py", "_sovagrid_restore_security_state")
+            security = cast("SecurityAPI", self.restore._sibling("managed_security_state.py", "_sovagrid_restore_security_state"))
             compatible = security.bundle_supports(self.restore.backup.ROOT / "opt/sovagrid-src")
             # Bound clone + potential full rollback journal + WAL consolidation.
             needed = 2 * sum(item["size"] for item in proof["original"].values()) + 64 * 1024**2

@@ -82,14 +82,14 @@ def unique(pairs: Iterable[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def object_json(raw: bytes) -> dict[str, Any]:
+def object_json(raw: bytes) -> dict[str, object]:
     try:
         value = json.loads(raw, object_pairs_hook=unique,
                            parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
     except (ValueError, UnicodeError, TypeError):
         raise RestoreError("INVALID_INPUT") from None
     need(type(value) is dict)
-    return cast("dict[str, Any]", value)
+    return cast("dict[str, object]", value)
 
 
 def identity(value: object) -> str:
@@ -179,7 +179,7 @@ class PrivateStore:
         finally:
             os.close(fd)
 
-    def read(self, folder: Path, name: str = "state.json") -> dict[str, Any]:
+    def read(self, folder: Path, name: str = "state.json") -> dict[str, object]:
         return object_json(self.file(folder / name))
 
     def write(self, folder: Path, value: object, name: str = "state.json") -> None:
@@ -258,10 +258,10 @@ class BrowserImports:
         state = self.store.read(folder)
         need(set(state) == {"protocol", "source_id", "archive_id", "artifacts", "files", "chunks", "pending"} and
              state["protocol"] == PROTOCOL and state["source_id"] == folder.name and
-             ID.fullmatch(state["archive_id"]), "UNSAFE_STATE")
+             ID.fullmatch(cast(str, state["archive_id"])), "UNSAFE_STATE")
         artifacts(state["artifacts"])
         need(type(state["files"]) is dict and set(state["files"]) == set(ORDER) and
-             type(state["chunks"]) is list and len(state["chunks"]) <= 8192 and
+             type(state["chunks"]) is list and len(cast(list[object], state["chunks"])) <= 8192 and
              (state["pending"] is None or type(state["pending"]) is dict), "UNSAFE_STATE")
         return cast("ImportState", state)
 
@@ -503,7 +503,7 @@ class WebRestoreJobs:
         value = object_json(result.stdout)
         need(value.get("ok") is True and value.get("phase") == "complete" and
              value.get("request_id") == request and type(value.get("archive")) is dict, "SOURCE_UNAVAILABLE")
-        archive = identity(value["archive"]["id"])
+        archive = identity(cast("dict[str, object]", value["archive"])["id"])
         root = Path("/var/lib/sovagrid-host-image-exports") / archive
         paths = {"host_manifest": Path("/var/lib/sovagrid-host-backups") / (archive + ".manifest.json"),
                  "host": Path("/var/lib/sovagrid-host-backups") / (archive + ".tar.gz"),

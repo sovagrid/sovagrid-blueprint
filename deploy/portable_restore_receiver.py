@@ -28,6 +28,8 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, IO, Iterator, Mapping, TypeGuard, cast
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import RestoreAPI, TargetAPI
+    from deploy.host_backup import ArchiveManifest
     from deploy.host_image_export import ImagePlatform
     from deploy.portable_restore_types import (PartState, PendingChunk, Publication, ReceiverStatus, Registration, RunnerMetadata, TransferIntent, TransferRequest, UploadState)
 
@@ -801,7 +803,7 @@ def _module(name: str) -> ModuleType:
 
 
 def _verify_registration(request: TransferRequest) -> None:
-    restore = _module("host_restore")
+    restore = cast("RestoreAPI", _module("host_restore"))
     exporter = restore._portable_export_module()
     try:
         verified = exporter.verify(request["archive_id"], require_receipt=True)
@@ -818,7 +820,7 @@ def _verify_uploaded(parent: int, request: TransferRequest, state: UploadState) 
     checked here; all host members, bundle bytes, image/config/RootFS and
     receipt bindings are parsed by the same pinned helpers used by verify().
     """
-    restore = _module("host_restore")
+    restore = cast("RestoreAPI", _module("host_restore"))
     exporter = restore._portable_export_module()
     try:
         with ExitStack() as stack:
@@ -837,6 +839,7 @@ def _verify_uploaded(parent: int, request: TransferRequest, state: UploadState) 
                 host["sha256"] == request["artifacts"]["host"]["sha256"] and _sha(host["source_manifest_sha256"]) and
                 isinstance(host["created_at"], str) and len(host["created_at"]) <= 40 and
                 host["created_at"].endswith("+00:00"), "INVALID_MANIFEST")
+            host = cast("ArchiveManifest", host)
             datetime.fromisoformat(host["created_at"])
             deadline = time.monotonic() + 1200
             restore._hash_archive(descriptors["host"], host, deadline=deadline)
@@ -971,7 +974,7 @@ def dispatch_frame(operation: str, frame: Any, stream: IO[bytes]) -> Mapping[str
         return {"status": request_status, "register": register, "deps": dependencies}[action](operation)
     if action in ("preview", "start", "operation-status", "recover", "retry"):
         verified_runner(operation)
-        return cast(Mapping[str, object], _module("portable_restore_target").dispatch_frame(operation, frame))
+        return cast("TargetAPI", _module("portable_restore_target")).dispatch_frame(operation, frame)
     raise Refused("INVALID_FRAME")
 
 

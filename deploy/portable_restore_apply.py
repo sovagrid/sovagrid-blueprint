@@ -28,13 +28,14 @@ import subprocess
 import sys
 import tarfile
 import time
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, Protocol, cast
+from typing import TYPE_CHECKING, Iterator, Mapping, Protocol, cast
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import PublicWebAPI, ImageInputsAPI, CoreAPI, ExporterAPI, RestoreAPI, RetryAPI, RuntimeAPI
     from deploy.host_backup import ArchiveManifest
     from deploy.host_image_export import ImageManifest, ImagePlatform, UnitState
     from deploy.public_web import PublicConfig
-    from deploy.portable_restore_types import (ApplyPreview, ApplyStatus, Desired, EnablementLink, ImageDesired, Proof, Resource, ResourceEntry, ResourcePlan, Step, Transaction, TreeProof)
+    from deploy.portable_restore_types import (RetryStatus, RetryReply, ApplyPreview, ApplyStatus, Desired, EnablementLink, ImageDesired, Proof, Resource, ResourceEntry, ResourcePlan, Step, Transaction, TreeProof)
 import uuid
 
 
@@ -886,7 +887,7 @@ class Images:
     SERVICES = frozenset(("hub", "web", "ssh-gateway"))
     CONFIG = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
-    def __init__(self, inputs: Inputs) -> None:
+    def __init__(self, inputs: ImageInputsAPI) -> None:
         self.inputs = inputs
         self._converted_cache: tuple[tuple[tuple[str, str], ...], dict[str, list[str]]] | None = None
 
@@ -1459,7 +1460,7 @@ class Services:
 
 
 @contextmanager
-def transaction_locks(restore: Any, *, images: bool = False) -> Iterator[tuple[int, Any]]:
+def transaction_locks(restore: RestoreAPI, *, images: bool = False) -> Iterator[tuple[int, ExporterAPI | None]]:
     """Installation -> staging -> image export, retained through the caller.
 
     Recovery only needs installation/staging locks: original archives may no
@@ -1597,7 +1598,7 @@ class Inputs:
     public_preview: ApplyPreview
     """Verified FDs retained from final preflight until commit or rollback."""
 
-    def __init__(self, restore: Any, identity: str, stage_fd: int, exporter: Any,
+    def __init__(self, restore: RestoreAPI, identity: str, stage_fd: int, exporter: ExporterAPI,
                  host_fd: int, host: ArchiveManifest, images_fd: int, images: ImageManifest,
                  metadata: dict[str, tuple[int, bytes, tuple[int, ...]]], preview: ApplyPreview) -> None:
         self.restore, self.identity, self.stage_fd = restore, identity, stage_fd
@@ -1620,8 +1621,8 @@ class Inputs:
         self.bindings = {
             "apply_review_sha256": preview["apply_review_sha256"],
             "stage_review_sha256": preview["stage_review_sha256"],
-            "source_manifest_sha256": host["source_manifest_sha256"],
-            "host_archive_sha256": host["sha256"],
+            "source_manifest_sha256": cast(str, host["source_manifest_sha256"]),
+            "host_archive_sha256": cast(str, host["sha256"]),
             "host_manifest_sha256": hashlib.sha256(metadata["host_manifest"][1]).hexdigest(),
             "images_sha256": images["sha256"],
             "image_manifest_sha256": hashlib.sha256(metadata["image_manifest"][1]).hexdigest(),
@@ -1661,7 +1662,7 @@ class Inputs:
 
 
 @contextmanager
-def held_inputs(restore: Any, identity: str, expected_apply_review_sha256: str | None, *,
+def held_inputs(restore: RestoreAPI, identity: str, expected_apply_review_sha256: str | None, *,
                 _for_preview: bool = False) -> Iterator[Inputs]:
     """Recheck a full v2 pair under locks and pin all five transferred files.
 
@@ -1674,6 +1675,7 @@ def held_inputs(restore: Any, identity: str, expected_apply_review_sha256: str |
             not isinstance(expected_apply_review_sha256, str) or SHA.fullmatch(expected_apply_review_sha256) is None):
         raise Refused("INVALID_RESTORE_REVIEW")
     with transaction_locks(restore, images=True) as (stage_fd, exporter), ExitStack() as stack:
+        exporter = cast("ExporterAPI", exporter)
         current_journal = Journal(stage_fd, identity, uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID)
         _refuse_other_journals(current_journal)
         current = current_journal.read()
@@ -1785,7 +1787,7 @@ def _full_preview(base: ApplyPreview, plan: ResourcePlan | None, blockers: list[
             "apply_review_sha256": hashlib.sha256(_canonical(review)).hexdigest()}
 
 
-def preview_host(restore: Any, identity: str) -> ApplyPreview:
+def preview_host(restore: RestoreAPI, identity: str) -> ApplyPreview:
     restore._require_root()
     identity = _id(identity)
     try:
@@ -1887,7 +1889,7 @@ def _public_target_check(inputs: Inputs, present: set[str]) -> PublicConfig | No
         return None
     # Validate generation files against the sealed stage before checking live
     # target interfaces/DNS. A response from the source server is never health.
-    helper = inputs.restore._sibling("public_web.py", "_sovagrid_restore_public_check")
+    helper = cast("PublicWebAPI", inputs.restore._sibling("public_web.py", "_sovagrid_restore_public_check"))
     staged = inputs.restore.backup._host(inputs.restore.STAGING) / inputs.identity
     public = helper.PublicWeb(root=staged, uid=inputs.restore.backup.ROOT_UID)
     try:
@@ -1897,7 +1899,7 @@ def _public_target_check(inputs: Inputs, present: set[str]) -> PublicConfig | No
         public.address_check(state["config"])
         if state["config"]["acme_environment"] != "production":
             raise Refused("RESTORE_PUBLIC_STAGING_UNSUPPORTED")
-        return cast("PublicConfig", state["config"])
+        return state["config"]
     except helper.PublicWebError as exc:
         raise Refused("PUBLIC_ENDPOINT_MISMATCH" if exc.code in (
             "ADDRESS_NOT_LOCAL", "IPV6_UNAVAILABLE") else
@@ -2187,7 +2189,7 @@ def build_resource_plan(inputs: Inputs, *, check_public: bool = True) -> Resourc
     return plan
 
 
-def host_status(restore: Any, identity: str) -> ApplyStatus:
+def host_status(restore: RestoreAPI, identity: str) -> ApplyStatus:
     """Read the atomic journal while a worker holds its mutation locks."""
     restore._require_root()
     identity = _id(identity)
@@ -2202,11 +2204,11 @@ def host_status(restore: Any, identity: str) -> ApplyStatus:
         os.close(stage_fd)
 
 
-def _host_runtime(restore: Any) -> Any:
-    return restore._sibling("portable_restore_runtime.py", "_sovagrid_restore_runtime")
+def _host_runtime(restore: RestoreAPI) -> RuntimeAPI:
+    return cast("RuntimeAPI", restore._sibling("portable_restore_runtime.py", "_sovagrid_restore_runtime"))
 
 
-def recover_host(restore: Any, identity: str) -> ApplyStatus:
+def recover_host(restore: RestoreAPI, identity: str) -> ApplyStatus:
     """Recover journal-owned effects; never repeat forward installation steps."""
     restore._require_root()
     identity = _id(identity)
@@ -2217,25 +2219,25 @@ def recover_host(restore: Any, identity: str) -> ApplyStatus:
         if value is None:
             raise Refused("RESTORE_NOT_FOUND")
         runtime = _host_runtime(restore)
-        plan = runtime.load(restore, sys.modules[__name__], stage_fd, identity, value["bindings"])
-        driver = runtime.Runtime(restore, sys.modules[__name__], plan, journal)
+        plan = runtime.load(restore, cast("CoreAPI", sys.modules[__name__]), stage_fd, identity, value["bindings"])
+        driver = runtime.Runtime(restore, cast("CoreAPI", sys.modules[__name__]), plan, journal)
         fence = Fence(restore.backup.ROOT, uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID)
         result = recover(journal, driver, fence=fence)
-        driver.cleanup_commit(journal.read())
+        driver.cleanup_commit(cast("Transaction", journal.read()))
         return result
 
 
-def host_retry_status(restore: Any, identity: str) -> dict[str, object] | None:
-    helper = restore._sibling("portable_restore_retry.py", "_sovagrid_portable_restore_retry_status")
-    return cast(dict[str, object] | None, helper.inspect(restore, sys.modules[__name__], identity))
+def host_retry_status(restore: RestoreAPI, identity: str) -> RetryStatus | None:
+    helper = cast("RetryAPI", restore._sibling("portable_restore_retry.py", "_sovagrid_portable_restore_retry_status"))
+    return helper.inspect(restore, cast("CoreAPI", sys.modules[__name__]), identity)
 
 
-def retry_host(restore: Any, identity: str, expected_terminal_sha256: str) -> dict[str, object]:
-    helper = restore._sibling("portable_restore_retry.py", "_sovagrid_portable_restore_retry")
-    return cast(dict[str, object], helper.retry(restore, sys.modules[__name__], identity, expected_terminal_sha256))
+def retry_host(restore: RestoreAPI, identity: str, expected_terminal_sha256: str) -> RetryReply:
+    helper = cast("RetryAPI", restore._sibling("portable_restore_retry.py", "_sovagrid_portable_restore_retry"))
+    return helper.retry(restore, cast("CoreAPI", sys.modules[__name__]), identity, expected_terminal_sha256)
 
 
-def _apply_host_checked(restore: Any, identity: str, expected_apply_review_sha256: str) -> ApplyStatus:
+def _apply_host_checked(restore: RestoreAPI, identity: str, expected_apply_review_sha256: str) -> ApplyStatus:
     """Run the verified transaction after the public capability check."""
     restore._require_root()
     identity = _id(identity)
@@ -2254,8 +2256,8 @@ def _apply_host_checked(restore: Any, identity: str, expected_apply_review_sha25
             if old["phase"] != "committed":
                 raise Refused("RESTORE_RECOVERY_REQUIRED")
             runtime = _host_runtime(restore)
-            plan = runtime.load(restore, sys.modules[__name__], stage_fd, identity, old["bindings"])
-            driver = runtime.Runtime(restore, sys.modules[__name__], plan, journal)
+            plan = runtime.load(restore, cast("CoreAPI", sys.modules[__name__]), stage_fd, identity, old["bindings"])
+            driver = runtime.Runtime(restore, cast("CoreAPI", sys.modules[__name__]), plan, journal)
             driver.cleanup_commit(old)
             Fence(restore.backup.ROOT, uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID).release(identity, old["bindings"])
             return _public(old)
@@ -2264,17 +2266,17 @@ def _apply_host_checked(restore: Any, identity: str, expected_apply_review_sha25
         if plan["bindings"]["resource_manifest_sha256"] != inputs.public_preview["resource_manifest_sha256"]:
             raise Refused("STALE_RESTORE_REVIEW")
         runtime = _host_runtime(restore)
-        runtime.persist(restore, sys.modules[__name__], inputs.stage_fd, plan)
+        runtime.persist(restore, cast("CoreAPI", sys.modules[__name__]), inputs.stage_fd, plan)
         journal = Journal(inputs.stage_fd, identity, uid=restore.backup.ROOT_UID,
                           gid=restore.backup.ROOT_GID)
-        driver = runtime.Runtime(restore, sys.modules[__name__], plan, journal, inputs=inputs)
+        driver = runtime.Runtime(restore, cast("CoreAPI", sys.modules[__name__]), plan, journal, inputs=inputs)
         result = run(journal, driver, plan["bindings"], driver.steps(),
                      fence=Fence(restore.backup.ROOT, uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID))
-        driver.cleanup_commit(journal.read())
+        driver.cleanup_commit(cast("Transaction", journal.read()))
         return result
 
 
-def apply_host(restore: Any, identity: str, expected_apply_review_sha256: str) -> ApplyStatus:
+def apply_host(restore: RestoreAPI, identity: str, expected_apply_review_sha256: str) -> ApplyStatus:
     restore._require_root()
     _id(identity)
     if not APPLY_ENABLED:

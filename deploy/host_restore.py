@@ -51,7 +51,11 @@ def _sibling(filename: str, name: str) -> ModuleType:
 
 
 if TYPE_CHECKING:
-    from deploy import host_backup as backup
+    from deploy.portable_restore_api import CoreAPI, ExporterAPI, RestoreAPI
+    from deploy.portable_restore_types import ApplyPreview, ArchiveInspection, CleanPlanView, StageMarker
+    from deploy.host_image_export import ImageReply, PortableReceipt
+    from deploy import host_backup as _host_backup
+    backup = _host_backup
 else:
     backup = _sibling("host_backup.py", "_sovagrid_host_restore_backup")
 PROTOCOL = "sovagrid-host-restore-plan-v1"
@@ -483,7 +487,7 @@ def _expected_stage_digest(files: dict[str, tuple[int, bytes]],
 
 
 def _inspect_tar(fd: int, manifest: backup.ArchiveManifest, sources: tuple[backup.Source, ...], *, deadline: float,
-                 managed_unit_hashes: dict[str, str] | None = None) -> dict[str, Any]:
+                 managed_unit_hashes: dict[str, str] | None = None) -> ArchiveInspection:
     os.lseek(fd, 0, os.SEEK_SET)
     seen: set[str] = set()
     directories: set[str] = set()
@@ -790,7 +794,7 @@ def clean_plan(identity: str) -> dict[str, Any]:
     identity_conflicts = _identity_conflicts(result["identities"])
     # Top-level namespace scans cannot see type-wide/dash-prefix overrides or
     # another target's wants/requires links. Inspect every standard unit path.
-    services = _sibling("portable_restore_apply.py", "_sovagrid_restore_unit_preflight")
+    services = cast("CoreAPI", _sibling("portable_restore_apply.py", "_sovagrid_restore_unit_preflight"))
     try:
         for source in sources:
             if source.path.startswith("/etc/systemd/system/"):
@@ -812,14 +816,14 @@ def clean_plan(identity: str) -> dict[str, Any]:
             "apply_available": False, "blockers": blockers}
 
 
-def _portable_export_module() -> ModuleType:
+def _portable_export_module() -> ExporterAPI:
     # Load only for the explicit portable plan. The exporter validates its
     # own private files, including the transfer receipt, without source-host
     # operation state.
-    return _sibling("host_image_export.py", "_sovagrid_restore_portable_export")
+    return cast("ExporterAPI", _sibling("host_image_export.py", "_sovagrid_restore_portable_export"))
 
 
-def _portable_metadata_hashes(exporter: Any, identity: str) -> dict[str, str]:
+def _portable_metadata_hashes(exporter: ExporterAPI, identity: str) -> dict[str, str]:
     """Hash the exact root-owned metadata beside the already bounded image tar.
 
     The image tar digest alone does not bind the operator's service activation
@@ -853,7 +857,7 @@ def _portable_metadata_hashes(exporter: Any, identity: str) -> dict[str, str]:
         os.close(directory_fd)
 
 
-def _verified_portable_pair(exporter: Any, identity: str) -> tuple[dict[str, Any], dict[str, str]]:
+def _verified_portable_pair(exporter: ExporterAPI, identity: str) -> tuple[ImageReply, dict[str, str]]:
     """Verify contents while preventing the exporter from replacing metadata."""
     _folder, root_fd = exporter._output(create=False)
     try:
@@ -991,7 +995,7 @@ def _restore_scratch_free() -> int:
         raise Refused("TARGET_CHECK_UNAVAILABLE") from exc
 
 
-def portable_clean_plan(identity: str) -> dict[str, Any]:
+def portable_clean_plan(identity: str) -> CleanPlanView:
     """Verify a transferred host+image pair and inspect clean-host conflicts.
 
     This is advisory and grants no restore authority. A future apply must
@@ -1016,11 +1020,11 @@ def portable_clean_plan(identity: str) -> dict[str, Any]:
             not isinstance(artifact.get("receipt"), dict) or
             not isinstance(artifact.get("platforms"), dict)):
         raise Refused("IMAGE_PAIR_INVALID")
-    receipt = artifact["receipt"]
+    receipt = cast("PortableReceipt", artifact["receipt"])
     if (receipt.get("host_archive_id") != identity or
             receipt.get("source_manifest_sha256") != clean["source_manifest_sha256"] or
             any(not isinstance(receipt.get(key), str) or
-                SHA.fullmatch(receipt[key]) is None
+                SHA.fullmatch(cast(str, receipt[key])) is None
                 for key in ("host_archive_sha256", "images_sha256")) or
             not isinstance(receipt.get("images"), dict) or
             set(artifact["platforms"]) != set(receipt["images"]) or
@@ -1087,7 +1091,7 @@ def portable_clean_plan(identity: str) -> dict[str, Any]:
             "apply_available": False,  # A final staged resource review is still required.
             "blockers": ([] if supported else ["APPLY_NOT_IMPLEMENTED"]) + physical_blockers}
     result["review_sha256"] = _portable_review_sha256(identity, result)
-    return result
+    return cast("CleanPlanView", result)
 
 
 def _portable_review_sha256(identity: str, plan_result: dict[str, Any]) -> str:
@@ -1189,7 +1193,7 @@ def _stage_parent(root_fd: int, components: list[str]) -> int:
 
 
 def _materialize(fd: int, root_fd: int, manifest: backup.ArchiveManifest, sources: tuple[backup.Source, ...],
-                 expected: dict[str, Any], *, deadline: float) -> None:
+                 expected: ArchiveInspection, *, deadline: float) -> None:
     """Copy only already-validated regular members into the private tree."""
     os.lseek(fd, 0, os.SEEK_SET)
     seen: set[str] = set()
@@ -1511,7 +1515,7 @@ def _portable_marker_name(identity: str) -> str:
     return ".portable-" + _id(identity) + ".json"
 
 
-def _read_portable_marker(root_fd: int, identity: str) -> dict[str, Any]:
+def _read_portable_marker(root_fd: int, identity: str) -> StageMarker:
     try:
         fd = os.open(_portable_marker_name(identity), os.O_RDONLY |
                      os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
@@ -1541,14 +1545,14 @@ def _read_portable_marker(root_fd: int, identity: str) -> dict[str, Any]:
              "tree_sha256", "created_at"} or
             receipt["protocol"] != PORTABLE_STAGE_PROTOCOL or
             receipt["id"] != identity or
-            any(not isinstance(receipt[key], str) or SHA.fullmatch(receipt[key]) is None
+            any(not isinstance(receipt[key], str) or SHA.fullmatch(cast(str, receipt[key])) is None
                 for key in digests) or
             type(receipt["image_bytes"]) is not int or
             not 0 < receipt["image_bytes"] <= 8 * 1024**3 or
             not isinstance(receipt["created_at"], str) or
             len(receipt["created_at"]) > 40):
         raise Refused("INVALID_PORTABLE_STAGE")
-    return receipt
+    return cast("StageMarker", receipt)
 
 
 def _rename_noreplace(root_fd: int, temporary: str, final: str) -> None:
@@ -1570,7 +1574,7 @@ def _rename_noreplace(root_fd: int, temporary: str, final: str) -> None:
         raise Refused("IO_ERROR")
 
 
-def _verify_staged_units(identity: str, receipt: dict[str, Any]) -> list[str]:
+def _verify_staged_units(identity: str, receipt: PortableReceipt) -> list[str]:
     """Bind every v2 managed unit (or v1 active unit) to staged archive bytes."""
     units = receipt.get("active_units")
     hashes = receipt.get("unit_hashes")
@@ -1791,7 +1795,7 @@ def portable_stage(identity: str, expected_review_sha256: str) -> dict[str, Any]
     return portable_stage_status(identity)
 
 
-def _portable_apply_preview_base(identity: str, *, _root_fd: int | None = None) -> dict[str, Any]:
+def _portable_apply_preview_base(identity: str, *, _root_fd: int | None = None) -> ApplyPreview:
     """Internal sealed-pair/target observation, extended by the common planner."""
     _require_root()
     identity = _id(identity)
@@ -1840,28 +1844,28 @@ def _portable_apply_preview_base(identity: str, *, _root_fd: int | None = None) 
             "blockers": ["APPLY_NOT_IMPLEMENTED", *bounded]}
 
 
-def portable_apply_preview(identity: str, *, _root_fd: int | None = None) -> dict[str, Any]:
+def portable_apply_preview(identity: str, *, _root_fd: int | None = None) -> ApplyPreview:
     # The internal base reads use an already held stage descriptor. The
     # public preview also checks the exact live resource/dependency policy.
     if _root_fd is not None:
         return _portable_apply_preview_base(identity, _root_fd=_root_fd)
-    transaction = _sibling("portable_restore_apply.py", "_sovagrid_portable_restore_preview")
+    transaction = cast("CoreAPI", _sibling("portable_restore_apply.py", "_sovagrid_portable_restore_preview"))
     try:
-        return cast(dict[str, Any], transaction.preview_host(sys.modules[__name__], identity))
+        return transaction.preview_host(cast("RestoreAPI", sys.modules[__name__]), identity)
     except transaction.Refused as exc:
         raise Refused(str(exc)) from None
 
 
 def _portable_transaction(command: str, identity: str, review: str | None = None) -> dict[str, Any]:
-    transaction = _sibling("portable_restore_apply.py", "_sovagrid_portable_restore_apply")
+    transaction = cast("CoreAPI", _sibling("portable_restore_apply.py", "_sovagrid_portable_restore_apply"))
     try:
         if command == "portable-apply":
-            return cast(dict[str, Any], transaction.apply_host(sys.modules[__name__], identity, review))
+            return cast(dict[str, Any], transaction.apply_host(cast("RestoreAPI", sys.modules[__name__]), identity, cast(str, review)))
         if command == "portable-apply-recover":
-            return cast(dict[str, Any], transaction.recover_host(sys.modules[__name__], identity))
+            return cast(dict[str, Any], transaction.recover_host(cast("RestoreAPI", sys.modules[__name__]), identity))
         if command == "portable-apply-retry":
-            return cast(dict[str, Any], transaction.retry_host(sys.modules[__name__], identity, review))
-        return cast(dict[str, Any], transaction.host_status(sys.modules[__name__], identity))
+            return cast(dict[str, Any], transaction.retry_host(cast("RestoreAPI", sys.modules[__name__]), identity, cast(str, review)))
+        return cast(dict[str, Any], transaction.host_status(cast("RestoreAPI", sys.modules[__name__]), identity))
     except transaction.Refused as exc:
         raise Refused(str(exc)) from None
     except RuntimeError as exc:

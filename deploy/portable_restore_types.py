@@ -7,8 +7,10 @@ Adapters import these only for checking, preserving their isolated -I loaders.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, TypedDict
+from collections.abc import Mapping
 
 if TYPE_CHECKING:
+    from deploy.host_backup import ArchiveSummary
     from deploy.host_image_export import ImagePlatform, UnitState
     from deploy.public_web import PublicConfig
 
@@ -170,6 +172,19 @@ class ApplyStatus(TypedDict):
 
 
 class ApplyPreview(TypedDict, total=False):
+    verified: bool
+    staged: bool
+    target_review_sha256: str
+    active_units: list[str]
+    target_empty: bool
+    target_conflicts: int
+    target_unsafe_paths: int
+    target_identity_conflicts: int
+    target_docker_conflicts: int
+    target_ports_in_use: int | None
+    target_vpn_ports_in_use: int | None
+    target_free_bytes: int
+    required_free_bytes: int
     ok: bool
     protocol: str
     id: str
@@ -357,7 +372,54 @@ class TargetStatusFields(TypedDict):
 
 
 class TargetStatus(TargetStatusFields, total=False):
-    preview: dict[str, object] | ApplyPreview
+    preview: Mapping[str, object]
     apply_review_sha256: str | None
     retry: RetryReply
     requires_fresh_preview: bool
+
+
+class ArchiveInspection(TypedDict):
+    archive: ArchiveSummary
+    source_manifest_sha256: object
+    uncompressed_bytes: int
+    entries: int
+    generated_bytecode_files: int
+    materialized_tree_sha256: str
+    identities: dict[str, dict[str, int]]
+    vpn_udp_ports: list[int]
+    vpn_ports_verified: bool
+
+
+class StageMarker(TypedDict):
+    protocol: str
+    id: str
+    review_sha256: str
+    archive_sha256: str
+    source_manifest_sha256: str
+    images_sha256: str
+    image_manifest_sha256: str
+    portable_receipt_sha256: str
+    image_bytes: int
+    tree_sha256: str
+    created_at: str
+
+
+class CleanPlanView(TypedDict):
+    host_archive_sha256: str
+    source_manifest_sha256: object
+    images_sha256: str
+    image_manifest_sha256: str
+    portable_receipt_sha256: str
+    image_bytes: int
+    target_conflicts: int
+    target_unsafe_paths: int
+    target_identity_conflicts: int
+    target_docker_conflicts: int
+    target_ports_in_use: int | None
+    target_vpn_ports_in_use: int | None
+    target_free_bytes: int
+    required_free_bytes: int
+    review_sha256: str
+    blockers: list[str]
+    target_ready: bool
+    target_empty: bool

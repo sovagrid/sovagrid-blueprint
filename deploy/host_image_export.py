@@ -48,7 +48,8 @@ def _sibling(filename: str, name: str) -> ModuleType:
 
 
 if TYPE_CHECKING:
-    from deploy import host_restore as restore
+    from deploy import host_restore as _host_restore
+    restore = _host_restore
     from deploy import host_backup as host_backup
     backup = host_backup
 else:

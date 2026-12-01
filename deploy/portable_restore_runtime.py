@@ -16,9 +16,10 @@ import os
 from pathlib import Path
 import stat
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Mapping, cast
+from typing import TYPE_CHECKING, Mapping, cast
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import ExporterAPI, ComposeAPI, ShadowAPI, QueueAPI, CoreAPI, RestoreAPI
     from deploy.host_image_export import UnitState
     from deploy.portable_restore_apply import Images, Identities, Inputs, Journal, Publisher, ResourceDriver, Services
     from deploy.portable_restore_compose import Compose
@@ -31,7 +32,7 @@ import uuid
 MAX_PLAN = 8 * 1024**2
 
 
-def _private_file(core: Any, restore: Any, stage_fd: int, name: str, raw: bytes) -> None:
+def _private_file(core: CoreAPI, restore: RestoreAPI, stage_fd: int, name: str, raw: bytes) -> None:
     try:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=stage_fd)
     except FileNotFoundError:
@@ -66,16 +67,16 @@ def _private_file(core: Any, restore: Any, stage_fd: int, name: str, raw: bytes)
             pass
 
 
-def persist(restore: Any, core: Any, stage_fd: int, plan: ResourcePlan) -> None:
+def persist(restore: RestoreAPI, core: CoreAPI, stage_fd: int, plan: ResourcePlan) -> None:
     raw = core._canonical(plan) + b"\n"
     if len(raw) > MAX_PLAN:
         raise core.Refused("RESTORE_RESOURCE_PLAN_LIMIT")
     _private_file(core, restore, stage_fd, ".apply-plan-" + plan["id"] + ".json", raw)
-    compose = restore._sibling("portable_restore_compose.py", "_sovagrid_restore_compose")
+    compose = cast("ComposeAPI", restore._sibling("portable_restore_compose.py", "_sovagrid_restore_compose"))
     _private_file(core, restore, stage_fd, ".apply-compose-" + plan["id"] + ".json", compose.override(plan))
 
 
-def load(restore: Any, core: Any, stage_fd: int, identity: str, bindings: dict[str, str]) -> ResourcePlan:
+def load(restore: RestoreAPI, core: CoreAPI, stage_fd: int, identity: str, bindings: dict[str, str]) -> ResourcePlan:
     descriptor = os.open(".apply-plan-" + core._id(identity) + ".json",
                          os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=stage_fd)
     try:
@@ -98,7 +99,7 @@ def load(restore: Any, core: Any, stage_fd: int, identity: str, bindings: dict[s
 
 
 class Reload:
-    def __init__(self, core: Any, services: Services, states: dict[str, UnitState]) -> None:
+    def __init__(self, core: CoreAPI, services: Services, states: dict[str, UnitState]) -> None:
         self.core, self.services = core, services
         self.hashes = {unit: state["sha256"] for unit, state in states.items()}
 
@@ -135,11 +136,11 @@ class Reload:
 
 
 class Runtime:
-    def __init__(self, restore: Any, core: Any, plan: ResourcePlan, journal: Journal, *, inputs: Inputs | None = None) -> None:
+    def __init__(self, restore: RestoreAPI, core: CoreAPI, plan: ResourcePlan, journal: Journal, *, inputs: Inputs | None = None) -> None:
         self.restore, self.core, self.plan, self.journal, self.inputs = restore, core, plan, journal, inputs
-        shadows = restore._sibling("portable_restore_shadow.py", "_sovagrid_restore_shadows")
-        compose = restore._sibling("portable_restore_compose.py", "_sovagrid_restore_compose")
-        queue = restore._sibling("portable_restore_queue.py", "_sovagrid_restore_queue")
+        shadows = cast("ShadowAPI", restore._sibling("portable_restore_shadow.py", "_sovagrid_restore_shadows"))
+        compose = cast("ComposeAPI", restore._sibling("portable_restore_compose.py", "_sovagrid_restore_compose"))
+        queue = cast("QueueAPI", restore._sibling("portable_restore_queue.py", "_sovagrid_restore_queue"))
         self.shadow_api = shadows
         self.shadows: Shadows = shadows.Shadows(restore, core, plan["id"], plan["resources"],
                                       uid=restore.backup.ROOT_UID, gid=restore.backup.ROOT_GID)
@@ -152,7 +153,7 @@ class Runtime:
                     "rootfs_sha256": {name: value["rootfs_sha256"] for name, value in plan["images"].items()}},
             platforms={name: value["platform"] for name, value in plan["images"].items()},
             runtime_ids={name: value["runtime_ids"] for name, value in plan["images"].items()},
-            exporter=restore._sibling("host_image_export.py", "_sovagrid_restore_reexport"),
+            exporter=cast("ExporterAPI", restore._sibling("host_image_export.py", "_sovagrid_restore_reexport")),
             stage_fd=journal.fd, root_uid=restore.backup.ROOT_UID, root_gid=restore.backup.ROOT_GID)
         self.images: Images = core.Images(image_inputs)
         self.services: Services = core.Services(restore.backup.ROOT, plan["unit_states"],

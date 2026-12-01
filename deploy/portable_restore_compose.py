@@ -24,9 +24,10 @@ import subprocess
 import time
 import urllib.request
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import WorkerAPI, CoreAPI, RestoreAPI
     from deploy.portable_restore_apply import Images
     from deploy.portable_restore_types import ContainerRecord, Proof, ResourcePlan, Step
 
@@ -50,7 +51,7 @@ def override(plan: ResourcePlan) -> bytes:
 
 
 class Compose:
-    def __init__(self, restore: Any, core: Any, plan: ResourcePlan, overlay: Path, *, image_adapter: Images | None = None) -> None:
+    def __init__(self, restore: RestoreAPI, core: CoreAPI, plan: ResourcePlan, overlay: Path, *, image_adapter: Images | None = None) -> None:
         self.restore, self.core, self.plan, self.overlay = restore, core, plan, overlay
         self.labels = {LABEL: plan["id"], REVIEW_LABEL: plan["bindings"]["apply_review_sha256"]}
         self.services = plan["compose_services"]
@@ -88,7 +89,7 @@ class Compose:
                 raise self.core.Refused("RESTORE_COMPOSE_OVERRIDE_CHANGED")
         finally:
             os.close(descriptor)
-        worker = self.restore._sibling("remote_update_worker.py", "_sovagrid_restore_compose_args")
+        worker = cast("WorkerAPI", self.restore._sibling("remote_update_worker.py", "_sovagrid_restore_compose_args"))
         worker.ROOT = self.restore.backup.ROOT
         args, _environment = worker.compose_args(self.restore.backup._host("/opt/sovagrid-src"))
         if args[:2] != ["docker", "compose"]:

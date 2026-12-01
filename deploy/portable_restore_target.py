@@ -21,6 +21,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
 if TYPE_CHECKING:
+    from deploy.portable_restore_api import CoreAPI, ReceiverAPI, RestoreAPI
     from deploy.portable_restore_types import ApplyStatus, RetryStatus, TargetControl, TargetStatus, TransferRequest
 
 sys.dont_write_bytecode = True
@@ -51,14 +52,14 @@ def _load(filename: str, name: str) -> ModuleType:
 
 
 @contextmanager
-def _context(identity: str) -> Iterator[tuple[Any, Any, Any, TransferRequest, int]]:
+def _context(identity: str) -> Iterator[tuple[ReceiverAPI, RestoreAPI, CoreAPI, TransferRequest, int]]:
     _need(os.geteuid() == 0 and isinstance(identity, str) and ID.fullmatch(identity), "INVALID_TARGET_OPERATION")
-    receiver: Any = _load("portable_restore_receiver.py", "_sovagrid_target_receiver")
+    receiver = cast("ReceiverAPI", _load("portable_restore_receiver.py", "_sovagrid_target_receiver"))
     runner = receiver.verified_runner(identity)
     _need(Path(__file__).resolve() == runner / "sovagrid-blueprint/deploy/portable_restore_target.py", "RUNNER_IDENTITY_MISMATCH")
     request = receiver.load_request(identity)
-    restored: Any = _load("host_restore.py", "_sovagrid_target_host_restore")
-    core: Any = _load("portable_restore_apply.py", "_sovagrid_target_restore_core")
+    restored = cast("RestoreAPI", _load("host_restore.py", "_sovagrid_target_host_restore"))
+    core = cast("CoreAPI", _load("portable_restore_apply.py", "_sovagrid_target_restore_core"))
     descriptor = restored.backup._safe_open(runner.parent, directory=True)
     try:
         core._private(os.fstat(descriptor), directory=True, uid=ROOT_UID, gid=ROOT_GID)
@@ -68,7 +69,7 @@ def _context(identity: str) -> Iterator[tuple[Any, Any, Any, TransferRequest, in
 
 
 @contextmanager
-def _lock(core: Any, fd: int, name: str) -> Iterator[None]:
+def _lock(core: CoreAPI, fd: int, name: str) -> Iterator[None]:
     descriptor = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
     try:
         core._private(os.fstat(descriptor), directory=False, uid=ROOT_UID, gid=ROOT_GID)
@@ -81,7 +82,7 @@ def _lock(core: Any, fd: int, name: str) -> Iterator[None]:
         os.close(descriptor)
 
 
-def _control(core: Any, fd: int, identity: str, request_sha: str) -> TargetControl | None:
+def _control(core: CoreAPI, fd: int, identity: str, request_sha: str) -> TargetControl | None:
     try:
         raw, _ = core._read_atomic_private_at(fd, CONTROL, maximum=16384, uid=ROOT_UID, gid=ROOT_GID)
     except FileNotFoundError:
@@ -98,7 +99,7 @@ def _control(core: Any, fd: int, identity: str, request_sha: str) -> TargetContr
     return cast("TargetControl", value)
 
 
-def _save(core: Any, fd: int, value: TargetControl) -> None:
+def _save(core: CoreAPI, fd: int, value: TargetControl) -> None:
     # Caller holds the operation control lock and has read/validated old state.
     temporary = ".target-operation-" + uuid.uuid4().hex + ".tmp"
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
@@ -132,16 +133,16 @@ def _tool(args: list[str], *, timeout: float = 30, accepted: tuple[int, ...] = (
         raise Refused("RESTORE_WORKER_START_UNCERTAIN") from exc
 
 
-def _kernel(restore: Any, core: Any, archive: str) -> ApplyStatus | None:
+def _kernel(restore: RestoreAPI, core: CoreAPI, archive: str) -> ApplyStatus | None:
     try:
-        return cast("ApplyStatus", core.host_status(restore, archive))
+        return core.host_status(restore, archive)
     except (core.Refused, FileNotFoundError) as exc:
         if isinstance(exc, FileNotFoundError) or str(exc) in ("RESTORE_NOT_FOUND", "STAGE_NOT_FOUND"):
             return None
         raise
 
 
-def _status(receiver: Any, restore: Any, core: Any, request: TransferRequest, fd: int) -> TargetStatus:
+def _status(receiver: ReceiverAPI, restore: RestoreAPI, core: CoreAPI, request: TransferRequest, fd: int) -> TargetStatus:
     transfer = receiver.request_status(request["operation_id"])
     state = _control(core, fd, request["operation_id"], transfer["request_sha256"])
     kernel = _kernel(restore, core, request["archive_id"])
@@ -243,7 +244,7 @@ def worker(identity: str, action: str, nonce: str) -> None:
         error = None
         try:
             if action == "apply":
-                core.apply_host(restore, request["archive_id"], value["apply_review_sha256"])
+                core.apply_host(restore, request["archive_id"], cast(str, value["apply_review_sha256"]))
             elif _kernel(restore, core, request["archive_id"]) is not None:
                 core.recover_host(restore, request["archive_id"])
         except Exception as exc:
